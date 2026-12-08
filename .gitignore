@@ -1,0 +1,13 @@
+config.json
+permissions.json
+token_usage.csv
+last_prompt.txt
+*.bak
+__pycache__/
+*.pyc
+.pytest_cache/
+memory/
+debuglog*.txt
+tools/.xsd_cache/
+_deps/
+dist/

@@ -1,0 +1,761 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<mdscript name="AI_Comms_Gov" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="md.xsd">
+<!--
+X4 AI Comms - 玩家派系总督(M24)
+
+总督 = 总部(player.headquarters)的经理; 没有总部就用玩家第一座有经理的空间站.
+全自动: 每 $Every(默认 10 分钟)巡视一次 -> 把问题清单发给 Python(event governor_tick)
+  -> 模型决定 -> 回复里的计划交给 AI_Comms_Fleet.Receive_Plan($auto=true)-> Finish_Plan 不弹面板, 
+  按报价逐项检查“余额 - 底线”, 够钱的直接 Run_Plan 执行; 结果写进 $Results, 下次巡视告诉总督.
+自己的船/站遇袭(event_player_owned_attacked)-> 同一星区 5 分钟一次 governor_alert, 马上处理防御.
+总督查行情(market_query)-> Market_Query 带 $gov -> 结果回到这里 -> governor_market 事件 -> 总督派货船进货.
+
+和对话共用一条管道: 只在没有在等回复, 玩家没在说话(通话中但 45 秒没说话也算空闲)时发; 
+总督请求在路上时玩家说话 -> AI_Comms.Send_Request 先存起来($Deferred), 总督回复后马上补发.
+
+聊天命令: /aigov 开关总督.和总部经理通话也能开关, 改底线, 定长期规矩(gov_set / gov_policy).
+故意单独成文件: 这里出错不影响对话和其他功能.
+-->
+<cues>
+
+  <library name="Init">
+    <actions>
+      <!-- 2026-11-07: $Touched = 总督开关被设置过(玩家手动开/关过, 或已自动就任过).
+           旧存档里总督曾经就任过($Station 有值)也算设置过, 免得玩家关掉的总督又自己冒出来 -->
+      <do_if value="not Globals.$Touched?">
+        <set_value name="Globals.$Touched" exact="(Globals.$On? and Globals.$On) or (Globals.$Station? and Globals.$Station != null)"/>
+      </do_if>
+      <do_if value="not Globals.$On?">
+        <set_value name="Globals.$On" exact="false"/>
+      </do_if>
+      <do_if value="not Globals.$Reserve?">
+        <set_value name="Globals.$Reserve" exact="1000000Cr"/>
+      </do_if>
+      <do_if value="not Globals.$Every?">
+        <set_value name="Globals.$Every" exact="600s"/>
+      </do_if>
+      <do_if value="not Globals.$Next?">
+        <set_value name="Globals.$Next" exact="0s"/>
+      </do_if>
+      <do_if value="not Globals.$Queue?">
+        <set_value name="Globals.$Queue" exact="[]"/>
+      </do_if>
+      <do_if value="not Globals.$InFlight?">
+        <set_value name="Globals.$InFlight" exact="false"/>
+      </do_if>
+      <do_if value="not Globals.$SentId?">
+        <set_value name="Globals.$SentId" exact="0"/>
+      </do_if>
+      <do_if value="not Globals.$SentAt?">
+        <set_value name="Globals.$SentAt" exact="0s"/>
+      </do_if>
+      <do_if value="not Globals.$Station?">
+        <set_value name="Globals.$Station" exact="null"/>
+      </do_if>
+      <do_if value="not Globals.$Results?">
+        <set_value name="Globals.$Results" exact="[]"/>
+      </do_if>
+      <do_if value="not Globals.$Threats?">
+        <set_value name="Globals.$Threats" exact="[]"/>
+      </do_if>
+      <do_if value="not Globals.$AlertNext?">
+        <set_value name="Globals.$AlertNext" exact="table[]"/>
+      </do_if>
+      <!-- 总督是总部里单独的一个人物(2026-11-02 用户定名“维克托”), 不是总部经理 -->
+      <do_if value="not Globals.$Name?">
+        <set_value name="Globals.$Name" exact="{98201,619}"/>
+      </do_if>
+      <do_if value="not Globals.$Actor?">
+        <set_value name="Globals.$Actor" exact="null"/>
+      </do_if>
+      <!-- 2026-11-06 自动执行开关(通讯面板按钮 / /aigovauto / 跟维克托说): 关掉时照常巡视, 只提建议, 不动手 -->
+      <!-- 只认真正的 true/false; 没有或是 null(2026-11-06 第一版的 bug 留下的)都回到默认“开” -->
+      <do_if value="not Globals.$Auto? or (typeof Globals.$Auto) == datatype.null">
+        <set_value name="Globals.$Auto" exact="true"/>
+      </do_if>
+    </actions>
+  </library>
+
+  <cue name="Globals">
+    <actions>
+      <include_actions ref="Init"/>
+    </actions>
+    <cues>
+      <!-- 读档后: 在路上的请求作废(管道那边已经没了) -->
+      <cue name="Reset_On_Load" instantiate="true">
+        <conditions>
+          <event_game_loaded/>
+        </conditions>
+        <actions>
+          <include_actions ref="Init"/>
+          <set_value name="Globals.$InFlight" exact="false"/>
+        </actions>
+      </cue>
+    </cues>
+  </cue>
+
+  <!-- 找总督府: 总部; 没有总部就用第一座有经理的站, 再没有就第一座站.输出 $govst(可能为 null) -->
+  <library name="Gov_Find">
+    <actions>
+      <set_value name="$govst" exact="@player.headquarters"/>
+      <do_if value="not @$govst.exists or not $govst.isplayerowned">
+        <set_value name="$govst" exact="null"/>
+        <find_station_by_true_owner name="$gfst" faction="faction.player" space="player.galaxy" multiple="true"/>
+        <do_for_each name="$gs" in="$gfst">
+          <do_if value="not $govst and @$gs.assignedcontrolentity.{controlpost.manager}.exists">
+            <set_value name="$govst" exact="$gs"/>
+          </do_if>
+        </do_for_each>
+        <do_if value="not $govst and $gfst.count gt 0">
+          <set_value name="$govst" exact="$gfst.{1}"/>
+        </do_if>
+      </do_if>
+    </actions>
+  </library>
+
+  <!-- 总督的名字 -> $govname -->
+  <library name="Gov_Name">
+    <actions>
+      <set_value name="$govname" exact="if Globals.$Name? then Globals.$Name else {98201,619}"/>
+    </actions>
+  </library>
+
+  <!--
+    总督本人: 总督府控制室里的一个人物(同原版 npc_agent.xml 放特工的做法: create_cue_actor + add_actor_to_room 控制室), 
+    通话时露的就是他的脸.输入 $govst.结果 Globals.$Actor(放不进去也照样能通话, 只是没有头像).
+  -->
+  <library name="Gov_Actor">
+    <actions>
+      <!-- 2026-11-02 第二次实测: 人物建出来了, 但还没放进房间时 .exists 是 false(于是名字没改, 没放进控制室, 通话用了经理的脸).改成只看变量是不是空 -->
+      <do_if value="not Globals.$Actor">
+        <!-- 2026-11-02 第一次实测没建出来(cue="Globals" 是已完成的 cue, 可能留不住人物): 改挂在一个永远在等的 cue 上, tag 用通用的 crew -->
+        <create_cue_actor name="Globals.$Actor" cue="Actor_Holder">
+          <select faction="faction.argon" tags="tag.crew"/>
+          <owner exact="faction.player"/>
+        </create_cue_actor>
+        <do_if value="Globals.$Actor">
+          <set_object_name object="Globals.$Actor" name="if Globals.$Name? then Globals.$Name else {98201,619}"/>
+          <set_entity_traits entity="Globals.$Actor" missionactor="true" customhandler="true" subtitlename="true"/>
+        </do_if>
+        <debug_text text="'AI_Comms: governor actor created: %s'.[@Globals.$Actor.knownname]" filter="general"/>
+      </do_if>
+      <!-- 旧存档里的人物是在“改名”那步失效时建的(2026-11-02 日志里还叫 洛敏 格拉泽), 每次都检查一下名字 -->
+      <do_if value="Globals.$Actor and @Globals.$Actor.knownname != (if Globals.$Name? then Globals.$Name else {98201,619})">
+        <set_object_name object="Globals.$Actor" name="if Globals.$Name? then Globals.$Name else {98201,619}"/>
+        <debug_text text="'AI_Comms: governor actor renamed to %s'.[@Globals.$Actor.knownname]" filter="general"/>
+      </do_if>
+      <do_if value="Globals.$Actor and @$govst.exists and @Globals.$Actor.container != $govst">
+        <add_actor_to_room actor="Globals.$Actor" object="$govst.controlroom" result="$placed"/>
+        <debug_text text="'AI_Comms: governor actor %s placed in %s: %s'.[Globals.$Actor.knownname, $govst.knownname, @$placed]" filter="general"/>
+      </do_if>
+    </actions>
+  </library>
+
+  <!-- 只用来挂住总督这个人物(create_cue_actor 的 cue), 永远不会触发 -->
+  <cue name="Actor_Holder">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+  </cue>
+
+  <!-- 准备好总督本人(AI_Comms.Start_Gov_Call 接通前调用) -->
+  <cue name="Ensure_Actor" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <include_actions ref="Gov_Find"/>
+      <include_actions ref="Gov_Actor"/>
+    </actions>
+  </cue>
+
+  <!--
+    开关 / 设置.param = null(/aigov: 切换)或 table[$on, $reserve(Cr 数字), $every(分钟)]
+  -->
+  <cue name="Set" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="$p" exact="event.param"/>
+      <set_value name="Globals.$Touched" exact="true"/>
+      <set_value name="$was" exact="Globals.$On"/>
+      <set_value name="$on" exact="not Globals.$On"/>
+      <set_value name="$extra" exact="''"/>
+      <do_if value="(typeof $p) == datatype.table">
+        <set_value name="$on" exact="if $p.$on? then $p.$on == true or $p.$on == 1 else Globals.$On"/>
+        <do_if value="$p.$reserve? and $p.$reserve ge 0">
+          <set_value name="Globals.$Reserve" exact="($p.$reserve)i * 1Cr"/>
+          <set_value name="$extra" exact="$extra + {98201,620}.[($p.$reserve)i]"/>
+        </do_if>
+        <do_if value="$p.$auto? and (typeof $p.$auto) != datatype.null">
+          <set_value name="Globals.$Auto" exact="$p.$auto == true or $p.$auto == 1"/>
+          <set_value name="$extra" exact="$extra + (if Globals.$Auto then {98201,621} else {98201,622})"/>
+          <signal_cue_instantly cue="md.AI_Comms_UI.Refresh"/>
+        </do_if>
+        <do_if value="$p.$every? and $p.$every ge 5">
+          <set_value name="Globals.$Every" exact="[($p.$every)i, 60].min * 60s"/>
+          <set_value name="$extra" exact="$extra + {98201,623}.[(Globals.$Every / 60s)i]"/>
+          <set_value name="Globals.$Next" exact="[Globals.$Next, player.age + Globals.$Every].min"/>
+        </do_if>
+      </do_if>
+      <include_actions ref="Gov_Find"/>
+      <do_if value="$on and not $govst">
+        <set_value name="Globals.$On" exact="false"/>
+        <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,624}"/>
+      </do_if>
+      <do_elseif value="$on">
+        <set_value name="Globals.$On" exact="true"/>
+        <set_value name="Globals.$Station" exact="$govst"/>
+        <include_actions ref="Gov_Name"/>
+        <include_actions ref="Gov_Actor"/>
+        <do_if value="not $was">
+          <set_value name="Globals.$Next" exact="player.age + 60s"/>
+          <signal_cue_instantly cue="md.Chat_Window_API.Print"
+            param="{98201,625}.[
+              $govname, $govst.knownname, (Globals.$Every / 60s)i, (Globals.$Reserve / 1Cr)i, $extra, $govst.knownname]"/>
+          <write_to_logbook category="upkeep" title="{98201,626}" text="{98201,627}.[$govname, $govst.knownname]"/>
+        </do_if>
+        <do_elseif value="$extra != ''">
+          <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,628}.[$extra]"/>
+        </do_elseif>
+      </do_elseif>
+      <do_else>
+        <set_value name="Globals.$On" exact="false"/>
+        <set_value name="Globals.$Queue" exact="[]"/>
+        <do_if value="$was">
+          <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,629}.[$extra]"/>
+        </do_if>
+        <do_elseif value="$extra != ''">
+          <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,630}.[$extra]"/>
+        </do_elseif>
+      </do_else>
+      <debug_text text="'AI_Comms: governor set on=%s station=%s reserve=%s every=%s'.[Globals.$On, @$govst.knownname, Globals.$Reserve, Globals.$Every]" filter="general"/>
+    </actions>
+  </cue>
+
+  <!--
+    自动执行开关(2026-11-06, 用户: 有时候玩家想自己动手管理).param: null = 切换, true/false = 设定.
+    关掉时: 照常巡视, 在左下角提建议, 计划一律不执行(玩家跟维克托通话时提的计划照旧走面板确认).
+  -->
+  <cue name="Set_Auto" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="$p" exact="event.param"/>
+      <!-- 2026-11-06 修: MD 里 null == false 成立, 原来点按钮(param=null)被当成“设为关”, 开关卡在 null 上打不开.
+           现在 null 一律当“切换”, 结果一律存成真正的 true/false(旧存档里已经是 null 的, 切换后就是 true) -->
+      <set_value name="$cur" exact="Globals.$Auto == true"/>
+      <do_if value="(typeof $p) == datatype.null">
+        <set_value name="Globals.$Auto" exact="not $cur"/>
+      </do_if>
+      <do_else>
+        <set_value name="Globals.$Auto" exact="$p == true or $p == 1"/>
+      </do_else>
+      <set_value name="$msg" exact="if Globals.$Auto
+        then {98201,631}.[Globals.$Name]
+        else {98201,632}.[Globals.$Name]"/>
+      <signal_cue_instantly cue="md.Chat_Window_API.Print" param="$msg"/>
+      <show_notification text="if Globals.$Auto then {98201,633} else {98201,634}"/>
+      <do_if value="not Globals.$On">
+        <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,635}"/>
+      </do_if>
+      <debug_text text="'AI_Comms: governor auto=%s'.[Globals.$Auto]" filter="general"/>
+    </actions>
+  </cue>
+
+  <!-- 加进待发队列.输入 $qkind, $qinfo(table).同类的巡视只排一个 -->
+  <library name="Push">
+    <actions>
+      <set_value name="$dup" exact="false"/>
+      <do_for_each name="$q" in="Globals.$Queue">
+        <do_if value="$q.$kind == $qkind and $qkind == 'governor_tick'">
+          <set_value name="$dup" exact="true"/>
+        </do_if>
+      </do_for_each>
+      <do_if value="not $dup and Globals.$Queue.count lt 5">
+        <append_to_list name="Globals.$Queue" exact="table[$kind = $qkind, $info = $qinfo, $t = player.age]"/>
+      </do_if>
+    </actions>
+  </library>
+
+  <!-- 定期巡视 -->
+  <!--
+    2026-11-07 用户: 新开档, 接管总部后总督没有出现(以前都要手动 /aigov, 老存档早就开过所以一直在).
+    现在: 总督开关从没被设置过时, 玩家一有总部(或第一座自己的空间站)就自动就任, 左下角通知; 
+    玩家用 /aigov, 面板按钮或对话关掉以后($Touched=true)就不再自动开启.
+  -->
+  <cue name="Auto_Appoint" instantiate="true" checkinterval="60s">
+    <conditions>
+      <check_value value="not @Globals.$Touched and not @Globals.$On"/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <do_if value="not Globals.$Touched and not Globals.$On">
+        <include_actions ref="Gov_Find"/>
+        <do_if value="$govst">
+          <debug_text text="'AI_Comms: governor auto-appointed at %s'.[$govst.knownname]" filter="general"/>
+          <signal_cue_instantly cue="Set" param="table[$on = true]"/>
+          <show_notification text="{98201,636}.[(if Globals.$Name? then Globals.$Name else {98201,619}), $govst.knownname]"/>
+        </do_if>
+      </do_if>
+    </actions>
+  </cue>
+
+  <cue name="Tick" instantiate="true" checkinterval="30s">
+    <conditions>
+      <check_value value="Globals.$On? and Globals.$On and player.age ge Globals.$Next"/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="Globals.$Next" exact="player.age + Globals.$Every"/>
+      <set_value name="$qkind" exact="'governor_tick'"/>
+      <set_value name="$qinfo" exact="table[]"/>
+      <include_actions ref="Push"/>
+    </actions>
+  </cue>
+
+  <!-- 有空就把队列里的第一件事发出去 -->
+  <cue name="Pump" instantiate="true" checkinterval="3s">
+    <conditions>
+      <check_value value="Globals.$Queue? and (Globals.$Queue.count gt 0 or Globals.$InFlight)"/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <!-- 回复丢了(管道服务重启等): 2 分钟后放弃 -->
+      <do_if value="Globals.$InFlight and player.age - Globals.$SentAt gt 160s">
+        <set_value name="Globals.$InFlight" exact="false"/>
+        <debug_text text="'AI_Comms: governor request %s given up'.[Globals.$SentId]" filter="general"/>
+        <signal_cue_instantly cue="md.AI_Comms.Flush_Deferred"/>
+      </do_if>
+      <do_if value="not Globals.$On">
+        <set_value name="Globals.$Queue" exact="[]"/>
+      </do_if>
+      <do_elseif value="Globals.$Queue.count gt 0 and not Globals.$InFlight and not md.AI_Comms.Globals.$Busy and not @md.AI_Comms_Fleet.Globals.$Pending
+                        and (not @md.AI_Comms.Globals.$Target.exists or not md.AI_Comms.Globals.$LastReq? or player.age - md.AI_Comms.Globals.$LastReq gt 45s)">
+        <set_value name="$q" exact="Globals.$Queue.{1}"/>
+        <remove_value name="Globals.$Queue.{1}"/>
+        <!-- 排太久的(例如玩家一直在说话): 遇袭和行情过时了就丢掉, 巡视照做 -->
+        <do_if value="$q.$kind == 'governor_tick' or player.age - $q.$t lt 600s">
+          <include_actions ref="Send"/>
+        </do_if>
+      </do_elseif>
+    </actions>
+  </cue>
+
+  <!-- 发请求.输入 $q(table[$kind, $info]) -->
+  <library name="Send">
+    <actions>
+      <include_actions ref="Gov_Find"/>
+      <do_if value="not $govst">
+        <set_value name="Globals.$On" exact="false"/>
+        <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,637}"/>
+      </do_if>
+      <do_else>
+        <set_value name="Globals.$Station" exact="$govst"/>
+        <include_actions ref="Gov_Name"/>
+        <set_value name="$ev" exact="$q.$info.clone"/>
+        <set_value name="$ev.$kind" exact="$q.$kind"/>
+        <set_value name="$ev.$reserve" exact="(Globals.$Reserve / 1Cr)i"/>
+        <set_value name="$ev.$auto" exact="Globals.$Auto"/>
+        <do_if value="$q.$kind == 'governor_tick'">
+          <include_actions ref="Scan"/>
+          <set_value name="$ev.$issues" exact="$issues"/>
+          <set_value name="$ev.$results" exact="Globals.$Results"/>
+          <set_value name="Globals.$Results" exact="[]"/>
+          <include_actions ref="Threat_List"/>
+          <set_value name="$ev.$threats" exact="$thr"/>
+        </do_if>
+        <set_value name="$obj" exact="$govst"/>
+        <set_value name="$world" exact="table[]"/>
+        <include_actions ref="md.AI_Comms.Collect_Own"/>
+        <set_value name="$rid" exact="md.AI_Comms.Globals.$NextId"/>
+        <set_value name="md.AI_Comms.Globals.$PendingId" exact="$rid"/>
+        <set_value name="md.AI_Comms.Globals.$NextId" operation="add"/>
+        <set_value name="Globals.$SentId" exact="$rid"/>
+        <set_value name="Globals.$SentAt" exact="player.age"/>
+        <set_value name="Globals.$InFlight" exact="true"/>
+        <set_value name="player.entity.$ai_comms_request" exact="table[
+          $type      = 'event',
+          $id        = $rid,
+          $text      = '',
+          $save_id   = '%s'.[player.name],
+          $game_time = player.age / 1s,
+          $npc = table[
+            $id           = 'player:governor',
+            $name         = $govname,
+            $role         = 'governor',
+            $faction      = '%s'.[@$govst.trueowner.id],
+            $faction_name = '%s'.[@$govst.trueowner.knownname],
+            $ship         = '%s'.[$govst.knownname],
+            $sector       = '%s'.[@$govst.sector.knownname],
+          ],
+          $player = table[
+            $name     = '%s'.[player.name],
+            $relation = 0.0,
+            $credits  = (player.money / 1Cr)i,
+          ],
+          $world = $world,
+          $event = $ev,
+        ]"/>
+        <raise_lua_event name="'AIComms.Encode'"/>
+        <debug_text text="'AI_Comms: governor %s sent id %s (%s issues)'.[$q.$kind, $rid, @$ev.$issues.count]" filter="general"/>
+      </do_else>
+    </actions>
+  </library>
+
+  <!--
+    巡视: 空间站和船队的问题, 结果 $issues(每项 table[$kind, $id, $name, $sector, ...]).
+  -->
+  <library name="Scan">
+    <actions>
+      <set_value name="$issues" exact="[]"/>
+      <find_station_by_true_owner name="$myst" faction="faction.player" space="player.galaxy" multiple="true"/>
+      <do_for_each name="$st" in="$myst">
+        <do_if value="@$st.productions.count gt 0 and $issues.count lt 40">
+          <set_value name="$base" exact="table[$id = '%s'.[$st.idcode], $name = '%s'.[$st.knownname], $sector = '%s'.[@$st.sector.knownname]]"/>
+          <set_value name="$mgr" exact="@$st.assignedcontrolentity.{controlpost.manager}"/>
+          <set_value name="$building" exact="@$st.modules.construction.count gt 0"/>
+          <set_value name="$ntr" exact="0"/>
+          <do_for_each name="$sub" in="if @$st.subordinates then $st.subordinates else []">
+            <do_if value="@$sub.assignment == assignment.trade">
+              <set_value name="$ntr" operation="add"/>
+            </do_if>
+          </do_for_each>
+          <do_if value="not $mgr and not $building">
+            <set_value name="$x" exact="$base.clone"/>
+            <set_value name="$x.$kind" exact="'no_manager'"/>
+            <append_to_list name="$issues" exact="$x"/>
+          </do_if>
+          <do_elseif value="$mgr">
+            <set_value name="$have" exact="(@$st.money / 1Cr)i"/>
+            <set_value name="$need" exact="(@$st.productionmoney / 1Cr)i"/>
+            <do_if value="$need gt 0 and $have * 3 lt $need">
+              <set_value name="$x" exact="$base.clone"/>
+              <set_value name="$x.$kind" exact="'low_funds'"/>
+              <set_value name="$x.$money" exact="$have"/>
+              <set_value name="$x.$need" exact="$need"/>
+              <append_to_list name="$issues" exact="$x"/>
+            </do_if>
+            <do_if value="$ntr == 0">
+              <set_value name="$x" exact="$base.clone"/>
+              <set_value name="$x.$kind" exact="'no_traders'"/>
+              <append_to_list name="$issues" exact="$x"/>
+            </do_if>
+            <set_value name="$short" exact="[]"/>
+            <do_for_each name="$w" in="if @$st.resources.pure.count gt 0 then $st.resources.pure.list else []">
+              <set_value name="$tgt" exact="@$st.cargo.{$w}.target"/>
+              <do_if value="$tgt gt 0 and @$st.cargo.{$w}.count * 5 lt $tgt and $short.count lt 6">
+                <append_to_list name="$short" exact="table[$id = '%s'.[$w.id], $name = '%s'.[$w.name], $count = @$st.cargo.{$w}.count, $target = $tgt]"/>
+              </do_if>
+            </do_for_each>
+            <do_if value="$short.count gt 0">
+              <set_value name="$x" exact="$base.clone"/>
+              <set_value name="$x.$kind" exact="'short_wares'"/>
+              <set_value name="$x.$wares" exact="$short"/>
+              <append_to_list name="$issues" exact="$x"/>
+            </do_if>
+            <set_value name="$full" exact="[]"/>
+            <do_for_each name="$w" in="if @$st.products.count gt 0 then $st.products.list else []">
+              <set_value name="$tgt" exact="@$st.cargo.{$w}.target"/>
+              <do_if value="$tgt gt 0 and @$st.cargo.{$w}.count * 10 ge $tgt * 9 and $full.count lt 6">
+                <append_to_list name="$full" exact="table[$id = '%s'.[$w.id], $name = '%s'.[$w.name], $count = @$st.cargo.{$w}.count, $target = $tgt]"/>
+              </do_if>
+            </do_for_each>
+            <do_if value="$full.count gt 0">
+              <set_value name="$x" exact="$base.clone"/>
+              <set_value name="$x.$kind" exact="'products_full'"/>
+              <set_value name="$x.$wares" exact="$full"/>
+              <append_to_list name="$issues" exact="$x"/>
+            </do_if>
+          </do_elseif>
+          <do_if value="@$st.hullpercentage gt 0 and $st.hullpercentage lt 70">
+            <set_value name="$x" exact="$base.clone"/>
+            <set_value name="$x.$kind" exact="'station_damaged'"/>
+            <set_value name="$x.$hull" exact="($st.hullpercentage)i"/>
+            <append_to_list name="$issues" exact="$x"/>
+          </do_if>
+        </do_if>
+      </do_for_each>
+
+      <set_value name="$ndmg" exact="0"/>
+      <set_value name="$nidle" exact="0"/>
+      <find_ship_by_true_owner name="$myships" faction="faction.player" space="player.galaxy" multiple="true"/>
+      <do_for_each name="$s" in="$myships">
+        <do_if value="$s != player.occupiedship and not $s.isclass.ship_xs and @$s.pilot.exists">
+          <do_if value="@$s.hullpercentage lt 50 and $ndmg lt 10 and '%s'.[@$s.order.id] != 'Repair'">
+            <set_value name="$ndmg" operation="add"/>
+            <append_to_list name="$issues" exact="table[
+              $kind = 'ship_damaged', $id = '%s'.[$s.idcode], $name = '%s'.[$s.knownname], $sector = '%s'.[@$s.sector.knownname],
+              $hull = ($s.hullpercentage)i, $repair = (@$s.repairprice / 1Cr)i]"/>
+          </do_if>
+          <do_if value="not @$s.order.exists and not @$s.commander.exists and $nidle lt 12">
+            <set_value name="$nidle" operation="add"/>
+            <set_value name="$sz_obj" exact="$s"/>
+            <include_actions ref="md.AI_Comms.Purpose_Of"/>
+            <include_actions ref="md.AI_Comms.Size_Of"/>
+            <append_to_list name="$issues" exact="table[
+              $kind = 'idle', $id = '%s'.[$s.idcode], $name = '%s'.[$s.knownname], $sector = '%s'.[@$s.sector.knownname],
+              $purpose = $pp, $size = $sz]"/>
+          </do_if>
+        </do_if>
+      </do_for_each>
+    </actions>
+  </library>
+
+  <!-- 最近 15 分钟的遇袭记录 -> $thr(发给 Python 的格式) -->
+  <library name="Threat_List">
+    <actions>
+      <set_value name="$thr" exact="[]"/>
+      <set_value name="$keep" exact="[]"/>
+      <do_for_each name="$tr" in="Globals.$Threats">
+        <do_if value="player.age - $tr.$last le 900s">
+          <append_to_list name="$keep" exact="$tr"/>
+        </do_if>
+      </do_for_each>
+      <set_value name="Globals.$Threats" exact="$keep"/>
+      <do_for_each name="$tr" in="Globals.$Threats">
+        <set_value name="$guards" exact="0"/>
+        <do_if value="@$tr.$sector.exists">
+          <find_ship_by_true_owner name="$gd" faction="faction.player" space="$tr.$sector" primarypurpose="purpose.fight" multiple="true"/>
+          <set_value name="$guards" exact="$gd.count"/>
+        </do_if>
+        <append_to_list name="$thr" exact="table[
+          $sector = '%s'.[@$tr.$sector.knownname], $victim = $tr.$vname, $vid = $tr.$vid,
+          $attacker = $tr.$aname, $faction = $tr.$fname, $n = $tr.$n,
+          $hostile = @$tr.$fac.hasrelation.enemy.{faction.player},
+          $minutes = ((player.age - $tr.$first) / 60s)i, $guards = $guards]"/>
+      </do_for_each>
+    </actions>
+  </library>
+
+  <!-- 自己的船/站遇袭: 记下来; 同一星区 5 分钟内只报一次(governor_alert) -->
+  <cue name="Alert" instantiate="true">
+    <conditions>
+      <event_player_owned_attacked/>
+    </conditions>
+    <actions>
+      <do_if value="Globals.$On? and Globals.$On">
+        <include_actions ref="Init"/>
+        <set_value name="$vic" exact="event.object"/>
+        <set_value name="$att" exact="event.param"/>
+        <do_if value="@$att.exists and not ($att.isclass.ship or $att.isclass.station)">
+          <set_value name="$att" exact="@$att.container"/>
+        </do_if>
+        <do_if value="@$vic.exists and $vic != player.occupiedship and ($vic.isclass.ship or $vic.isclass.station) and @$vic.sector.exists
+                      and @$att.exists and not $att.isplayerowned">
+          <set_value name="$sec" exact="$vic.sector"/>
+          <set_value name="$tr" exact="null"/>
+          <do_for_each name="$x" in="Globals.$Threats">
+            <do_if value="$x.$sector == $sec and $x.$fac == $att.trueowner">
+              <set_value name="$tr" exact="$x"/>
+            </do_if>
+          </do_for_each>
+          <do_if value="$tr">
+            <set_value name="$tr.$n" operation="add"/>
+            <set_value name="$tr.$last" exact="player.age"/>
+            <set_value name="$tr.$vname" exact="'%s'.[$vic.knownname]"/>
+            <set_value name="$tr.$vid" exact="'%s'.[$vic.idcode]"/>
+          </do_if>
+          <do_else>
+            <do_if value="Globals.$Threats.count ge 10">
+              <remove_value name="Globals.$Threats.{1}"/>
+            </do_if>
+            <append_to_list name="Globals.$Threats" exact="table[
+              $sector = $sec, $fac = $att.trueowner, $fname = '%s'.[@$att.trueowner.knownname],
+              $aname = '%s'.[$att.knownname], $vname = '%s'.[$vic.knownname], $vid = '%s'.[$vic.idcode],
+              $n = 1, $first = player.age, $last = player.age]"/>
+          </do_else>
+          <do_if value="not Globals.$AlertNext.{$sec}? or player.age ge Globals.$AlertNext.{$sec}">
+            <set_value name="Globals.$AlertNext.{$sec}" exact="player.age + 300s"/>
+            <include_actions ref="Threat_List"/>
+            <set_value name="$qkind" exact="'governor_alert'"/>
+            <set_value name="$qinfo" exact="table[$threats = $thr, $sector = '%s'.[$sec.knownname]]"/>
+            <include_actions ref="Push"/>
+            <debug_text text="'AI_Comms: governor alert %s attacked by %s in %s'.[$vic.knownname, $att.knownname, $sec.knownname]" filter="general"/>
+          </do_if>
+        </do_if>
+      </do_if>
+    </actions>
+  </cue>
+
+  <!-- 总督查的行情回来了(AI_Comms_Fleet.Market_Query 带 $gov).param = 行情表 -->
+  <cue name="Market_Back" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <do_if value="Globals.$On">
+        <set_value name="$qkind" exact="'governor_market'"/>
+        <set_value name="$qinfo" exact="event.param"/>
+        <include_actions ref="Push"/>
+      </do_if>
+    </actions>
+  </cue>
+
+  <!--
+    原本要打给玩家的汇报(总督下单的船造好了, 站建好了), 改成记进执行结果; 有新资产就提前巡视, 好给它们派活.
+    param = table[$kind, $info](来自 AI_Comms.Report_Call)
+  -->
+  <cue name="Note" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="$k" exact="event.param.$kind"/>
+      <set_value name="$i" exact="event.param.$info"/>
+      <do_if value="$k == 'ships_built'">
+        <append_to_list name="Globals.$Results" exact="{98201,638}.[@$i.$names]"/>
+        <set_value name="Globals.$Next" exact="[Globals.$Next, player.age + 30s].min"/>
+      </do_if>
+      <do_elseif value="$k == 'station_built'">
+        <append_to_list name="Globals.$Results" exact="{98201,639}.[@$i.$names, (if @$i.$expand then {98201,640} else {98201,641})]"/>
+        <set_value name="Globals.$Next" exact="[Globals.$Next, player.age + 30s].min"/>
+      </do_elseif>
+      <do_while value="Globals.$Results.count gt 20">
+        <remove_value name="Globals.$Results.{1}"/>
+      </do_while>
+    </actions>
+  </cue>
+
+  <!-- 执行结果的一行(Say_Line 在自动执行时调用).param = 文字 -->
+  <cue name="Result" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <append_to_list name="Globals.$Results" exact="'%s'.[event.param]"/>
+      <do_while value="Globals.$Results.count gt 20">
+        <remove_value name="Globals.$Results.{1}"/>
+      </do_while>
+    </actions>
+  </cue>
+
+  <!-- 总督的回复(AI_Comms.On_Response 按请求 id 转过来).param = 回复表 -->
+  <cue name="On_Reply" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="Globals.$InFlight" exact="false"/>
+      <set_value name="$resp" exact="event.param"/>
+      <set_value name="$st" exact="Globals.$Station"/>
+      <do_if value="$resp.$type == 'error'">
+        <debug_text text="'AI_Comms: governor error %s'.[@$resp.$message]" filter="general"/>
+        <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,642}.[@$resp.$message]"/>
+      </do_if>
+      <do_elseif value="$resp.$type == 'reply'">
+        <debug_text text="'AI_Comms: governor reply %s, report %s, %s actions'.[@$resp.$reply, @$resp.$report, @$resp.$actions.count]" filter="general"/>
+        <do_if value="$resp.$notes? and (typeof $resp.$notes) == datatype.list">
+          <do_for_each name="$nt" in="$resp.$notes">
+            <debug_text text="'AI_Comms: governor note %s'.[$nt]" filter="general"/>
+          </do_for_each>
+        </do_if>
+        <do_if value="Globals.$On and @$st.exists and not Globals.$Auto">
+          <!-- 自动执行关着: 只把建议显示在左下角, 计划/报批/查行情一律不做 -->
+          <do_if value="@$resp.$report == true or @$resp.$report == 1">
+            <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,643}.[$resp.$speaker, $resp.$reply]"/>
+            <show_notification text="{98201,643}.[$resp.$speaker, $resp.$reply]"/>
+            <write_to_logbook category="upkeep" title="{98201,644}.[$resp.$speaker]" text="'%s'.[$resp.$reply]" object="$st"/>
+          </do_if>
+          <debug_text text="'AI_Comms: governor advise only (auto off), %s actions ignored'.[@$resp.$actions.count]" filter="general"/>
+        </do_if>
+        <do_elseif value="Globals.$On and @$st.exists">
+          <do_if value="@$resp.$report == true or @$resp.$report == 1">
+            <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,645}.[$resp.$speaker, $resp.$reply]"/>
+            <show_notification text="{98201,645}.[$resp.$speaker, $resp.$reply]"/>
+            <write_to_logbook category="upkeep" title="{98201,646}.[$resp.$speaker]" text="'%s'.[$resp.$reply]" object="$st"/>
+          </do_if>
+          <do_for_each name="$a" in="if $resp.$actions? and (typeof $resp.$actions) == datatype.list then $resp.$actions else []">
+            <!-- 指挥官要求报批的事(Python 标了 $ask): 几秒后接通他, 放到面板上等他点执行(先让自动执行的那份报完价) -->
+            <do_if value="$a.$type == 'plan' and @$a.$ask">
+              <signal_cue_instantly cue="Ask_Later" param="table[$plan = $a, $speaker = $resp.$speaker, $reply = $resp.$reply]"/>
+            </do_if>
+            <do_elseif value="$a.$type == 'plan'">
+              <signal_cue_instantly cue="md.AI_Comms_Fleet.Receive_Plan" param="table[$plan = $a, $from = $st, $auto = true, $gov = true]"/>
+            </do_elseif>
+            <do_elseif value="$a.$type == 'market_query'">
+              <signal_cue_instantly cue="md.AI_Comms_Fleet.Market_Query" param="table[$query = $a, $from = $st, $gov = true]"/>
+            </do_elseif>
+          </do_for_each>
+        </do_elseif>
+      </do_elseif>
+      <signal_cue_instantly cue="md.AI_Comms.Flush_Deferred"/>
+    </actions>
+  </cue>
+
+  <!-- 报批: 接通指挥官, 计划走正常流程(面板上“执行 / 取消”).玩家正和别人通话就等下次巡视再提 -->
+  <cue name="Ask_Later" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <delay exact="6s"/>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="$st" exact="Globals.$Station"/>
+      <do_if value="not @$st.exists">
+        <debug_text text="'AI_Comms: governor ask dropped (no station)'" filter="general"/>
+      </do_if>
+      <do_elseif value="not md.AI_Comms.Globals.$Busy and not @md.AI_Comms_Fleet.Globals.$Pending
+                        and (not @md.AI_Comms.Globals.$Target.exists or md.AI_Comms.Globals.$Target == $st)">
+        <set_value name="md.AI_Comms.Globals.$Target" exact="$st"/>
+        <set_value name="md.AI_Comms.Globals.$TargetRole" exact="'governor'"/>
+        <signal_cue_instantly cue="md.Chat_Window_API.Print"
+          param="{98201,647}.[event.param.$speaker, event.param.$reply]"/>
+        <show_notification text="{98201,648}.[event.param.$speaker]"/>
+        <signal_cue_instantly cue="md.AI_Comms_UI.Open"/>
+        <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line" param="table[$who = 'npc', $speaker = event.param.$speaker, $text = event.param.$reply]"/>
+        <signal_cue_instantly cue="md.AI_Comms_Fleet.Receive_Plan" param="table[$plan = event.param.$plan, $from = $st, $gov = true]"/>
+        <debug_text text="'AI_Comms: governor asks approval for %s items'.[@event.param.$plan.$items.count]" filter="general"/>
+      </do_elseif>
+      <do_else>
+        <set_value name="$line" exact="{98201,649}"/>
+        <signal_cue_instantly cue="Result" param="$line"/>
+        <debug_text text="'AI_Comms: governor ask postponed (player busy)'" filter="general"/>
+      </do_else>
+    </actions>
+  </cue>
+
+  <!-- 管道出错/超时: 总督的请求作废 -->
+  <cue name="Flight_Done" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <do_if value="Globals.$InFlight? and Globals.$InFlight">
+        <set_value name="Globals.$InFlight" exact="false"/>
+        <signal_cue_instantly cue="md.AI_Comms.Flush_Deferred"/>
+      </do_if>
+    </actions>
+  </cue>
+
+  <!-- /aigovnow: 立刻巡视一次(测试用) -->
+  <cue name="Now" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <do_if value="not Globals.$On">
+        <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,650}"/>
+      </do_if>
+      <do_else>
+        <set_value name="$qkind" exact="'governor_tick'"/>
+        <set_value name="$qinfo" exact="table[]"/>
+        <include_actions ref="Push"/>
+        <set_value name="Globals.$Next" exact="player.age + Globals.$Every"/>
+        <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,651}"/>
+      </do_else>
+    </actions>
+  </cue>
+
+</cues>
+</mdscript>

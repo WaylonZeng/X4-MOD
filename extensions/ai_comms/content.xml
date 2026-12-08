@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<content
+  id="ai_comms"
+  name="AI Comms (DeepSeek NPC Chat)"
+  description="Talk to NPC captains and station managers. Languages: Simplified Chinese and English. Online: an LLM (DeepSeek by default) via X4 Python Pipe Server. Offline: built-in scripts, no LLM needed."
+  author="zengweilong0511"
+  version="017"
+  date="2026-11-16"
+  save="false"
+  sync="false">
+
+  <text language="44" description="Talk to NPC captains and station managers. Languages: Simplified Chinese and English. Requires SirNukes Mod Support APIs. Optional: X4 Python Pipe Server + an LLM API key (DeepSeek by default) for LLM replies; without it the mod runs in offline mode (built-in scripts). Chat command /aimode switches modes." />
+
+  <!-- SirNukes Mod Support APIs -->
+  <dependency id="ws_2042901274" version="190" optional="false" name="Mod Support APIs"/>
+</content>

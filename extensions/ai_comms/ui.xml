@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<addon name="ai_comms" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../core/coreaddon.xsd">
+  <environment type="menus">
+    <file name="ui/ai_comms_offline.lua" />
+    <file name="ui/ai_comms.lua" />
+    <dependency name="sn_mod_support_apis" />
+  </environment>
+</addon>

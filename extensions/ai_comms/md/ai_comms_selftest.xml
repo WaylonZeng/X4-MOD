@@ -1,0 +1,1191 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<mdscript name="AI_Comms_Test" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="md.xsd">
+<!--
+X4 AI Comms - 游戏内自检（2026-11-08）
+
+聊天窗口输入：
+  /aitest        跑全部“可恢复”的测试（改了什么测完改回去；拨款会转回来）
+  /aitest full   另外真花钱买一张最便宜的模块蓝图、在两艘停在一起的船之间来回调一名船员
+  /aitest stop   中途停止
+
+做法：照真实流程走——
+  · 对话测试：强制离线模式，对自己的船/站/总督说话，看有没有回复（测 Lua 编码、离线大脑、MD 显示）；
+  · 功能测试：直接把“AI 给出的计划”交给 AI_Comms_Fleet.Receive_Plan（和 Python/离线大脑给的格式一样），
+    等面板出现计划后模拟点“执行”（AI_Comms_UI.On_Plan_Exec），再从游戏里读状态核对（改名、贸易商品、交易限制、配装档次、账户余额、上级……）；
+  · 测完把改动恢复（名字、贸易商品、交易限制恢复成“对所有人开放”、配装档次、拨款转回、调出上级）。
+结果：每项一行写进 debuglog（搜 “AI_Comms TEST”），聊天窗口同步显示，最后左下角弹出汇总。
+执行结果的文字由 AI_Comms_Fleet.Say_Line 在 Globals.$Run 时追加到 Globals.$Out。
+-->
+<cues>
+
+  <cue name="Globals">
+    <actions>
+      <set_value name="Globals.$Run" exact="false"/>
+    </actions>
+  </cue>
+
+  <!-- Lua 报回可买的蓝图（L.TestBP） -->
+  <cue name="On_TestBP" instantiate="true">
+    <conditions>
+      <event_ui_triggered screen="'AI_Comms'" control="'testbp'"/>
+    </conditions>
+    <actions>
+      <set_value name="Globals.$BP" exact="event.param3"/>
+    </actions>
+  </cue>
+
+  <cue name="Start" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <set_value name="$cmd" exact="'%s'.[event.param]"/>
+      <do_if value="$cmd == '/aitest stop'">
+        <do_if value="@Globals.$Run">
+          <include_actions ref="Finish"/>
+        </do_if>
+      </do_if>
+      <do_elseif value="@Globals.$Run">
+        <signal_cue_instantly cue="md.Chat_Window_API.Print" param="'[自检] 已经在跑了（/aitest stop 停止）'"/>
+      </do_elseif>
+      <do_elseif value="@md.AI_Comms.Globals.$Target.exists">
+        <signal_cue_instantly cue="md.Chat_Window_API.Print" param="'[自检] 请先挂断当前通讯（/bye），再输入 /aitest'"/>
+      </do_elseif>
+      <do_else>
+        <set_value name="Globals.$Full" exact="$cmd == '/aitest full'"/>
+        <set_value name="Globals.$BuyOnly" exact="$cmd == '/aitest buyships'"/>
+        <set_value name="Globals.$Results" exact="[]"/>
+        <set_value name="Globals.$NPass" exact="0"/>
+        <set_value name="Globals.$NFail" exact="0"/>
+        <set_value name="Globals.$NSkip" exact="0"/>
+        <set_value name="Globals.$NInfo" exact="0"/>
+        <set_value name="Globals.$Out" exact="[]"/>
+        <set_value name="Globals.$Idx" exact="1"/>
+        <set_value name="Globals.$Phase" exact="0"/>
+        <set_value name="Globals.$Ctx" exact="table[]"/>
+        <set_value name="Globals.$SavedMode" exact="if player.entity.$ai_comms_mode? and player.entity.$ai_comms_mode then '%s'.[player.entity.$ai_comms_mode] else 'auto'"/>
+        <!-- 对话测试一律用离线大脑：结果确定、不花 DeepSeek 的钱；测完恢复 -->
+        <set_value name="player.entity.$ai_comms_mode" exact="'offline'"/>
+        <!-- 总督自动执行会把闲船派走，自检期间先暂停，测完恢复 -->
+        <set_value name="Globals.$GovAuto" exact="if Globals.$PrepGovAuto? and (typeof Globals.$PrepGovAuto) != datatype.null then Globals.$PrepGovAuto else (if (typeof @md.AI_Comms_Gov.Globals.$Auto) == datatype.null then true else (md.AI_Comms_Gov.Globals.$Auto == true))"/>
+        <set_value name="md.AI_Comms_Gov.Globals.$Auto" exact="false"/>
+        <include_actions ref="Pick_Fixtures"/>
+        <set_value name="Globals.$Tests" exact="[
+          table[$n = 'env'],
+          table[$n = 'data'],
+          table[$n = 'chat', $who = 'ship', $text = '我能做什么'],
+          table[$n = 'chat', $who = 'ship', $text = '汇报情况'],
+          table[$n = 'chat', $who = 'ship', $text = '我的船都在哪'],
+          table[$n = 'chat', $who = 'ship', $text = '缺哪些蓝图'],
+          table[$n = 'chat', $who = 'station', $text = '汇报情况'],
+          table[$n = 'chat', $who = 'gov', $text = '有哪些规矩'],
+          table[$n = 'rename'],
+          table[$n = 'tradeware'],
+          table[$n = 'offers'],
+          table[$n = 'grade'],
+          table[$n = 'traderule'],
+          table[$n = 'discount'],
+          table[$n = 'fund'],
+          table[$n = 'commander'],
+          table[$n = 'cargo'],
+          table[$n = 'sellquote'],
+          table[$n = 'blueprint'],
+          table[$n = 'meeting'],
+          table[$n = 'report'],
+          table[$n = 'reportoff'],
+          table[$n = 'watchdog'],
+          table[$n = 'missions'],
+          table[$n = 'routes']
+        ]"/>
+        <do_if value="Globals.$Full">
+          <append_to_list name="Globals.$Tests" exact="table[$n = 'crew']"/>
+        </do_if>
+        <do_if value="Globals.$BuyOnly">
+          <set_value name="Globals.$Tests" exact="[table[$n = 'env'], table[$n = 'buyships']]"/>
+        </do_if>
+        <set_value name="Globals.$Run" exact="true"/>
+        <set_value name="Globals.$Wait" exact="player.age + 1s"/>
+        <debug_text text="'AI_Comms TEST START %s tests, full %s'.[Globals.$Tests.count, Globals.$Full]" filter="general"/>
+        <signal_cue_instantly cue="md.Chat_Window_API.Print"
+          param="'[自检] 开始，共 %s 项，大约 3 分钟。期间别操作通讯面板；会临时改一座站的设置，测完恢复（交易限制恢复为“对所有人开放”）。/aitest stop 可中途停止'.[Globals.$Tests.count]"/>
+        <show_notification text="'[AI通讯] 自检开始，共 %s 项'.[Globals.$Tests.count]"/>
+      </do_else>
+    </actions>
+  </cue>
+
+  <!-- 选测试对象：一艘闲着的船、一座运营中的站、一艘停在船坞的船 -->
+  <library name="Pick_Fixtures">
+    <actions>
+      <set_value name="Globals.$Ship" exact="null"/>
+      <set_value name="Globals.$Station" exact="null"/>
+      <set_value name="Globals.$SellShip" exact="null"/>
+      <find_ship_by_true_owner name="$fs" faction="faction.player" space="player.galaxy" multiple="true"/>
+      <set_value name="$any" exact="null"/>
+      <do_for_each name="$s" in="$fs">
+        <do_if value="$s != player.occupiedship and @$s.pilot.exists and not $s.isclass.ship_xs and not @$s.isdeployedconstructionvessel">
+          <do_if value="not $any">
+            <set_value name="$any" exact="$s"/>
+          </do_if>
+          <do_if value="not Globals.$Ship and not @$s.commander and (not @$s.orders or $s.orders.count == 0 or ($s.orders.count == 1 and @$s.order.id == 'DockAndWait'))
+            and not (md.AI_Comms_Fleet.Globals.$Routes? and md.AI_Comms_Fleet.Globals.$Routes.{'$' + $s.idcode}?)">
+            <set_value name="Globals.$Ship" exact="$s"/>
+          </do_if>
+          <do_if value="not Globals.$SellShip and @$s.dock.container and @$s.dock.container.shiptrader and @$s.dock.container.canbuildships
+            and (@$s.dock.container.isshipyard or @$s.dock.container.iswharf)">
+            <set_value name="Globals.$SellShip" exact="$s"/>
+          </do_if>
+        </do_if>
+      </do_for_each>
+      <set_value name="Globals.$ShipIdle" exact="Globals.$Ship != null"/>
+      <do_if value="not Globals.$Ship">
+        <set_value name="Globals.$Ship" exact="$any"/>
+      </do_if>
+      <find_station_by_true_owner name="$fst" faction="faction.player" space="player.galaxy" multiple="true"/>
+      <do_for_each name="$st" in="$fst">
+        <do_if value="@$st.isoperational and not Globals.$Station and $st != player.headquarters">
+          <set_value name="Globals.$Station" exact="$st"/>
+        </do_if>
+      </do_for_each>
+      <do_if value="not Globals.$Station and @player.headquarters.isoperational">
+        <set_value name="Globals.$Station" exact="player.headquarters"/>
+      </do_if>
+      <set_value name="Globals.$From" exact="if @Globals.$Ship.exists then Globals.$Ship else Globals.$Station"/>
+    </actions>
+  </library>
+
+  <!-- 每秒推进一步：Globals.$Tests.{$Idx} 的第 $Phase 阶段 -->
+  <cue name="Tick" instantiate="true" checkinterval="1s">
+    <conditions>
+      <check_value value="@Globals.$Run and player.age ge Globals.$Wait"/>
+    </conditions>
+    <actions>
+      <do_if value="Globals.$Idx gt Globals.$Tests.count">
+        <include_actions ref="Finish"/>
+      </do_if>
+      <do_else>
+        <set_value name="$T" exact="Globals.$Tests.{Globals.$Idx}"/>
+        <set_value name="$C" exact="Globals.$Ctx"/>
+        <set_value name="$ph" exact="Globals.$Phase"/>
+        <!-- 防卡死：同一项跑了 90 次（脚本出错会一直重进同一步）就判失败 -->
+        <set_value name="$C.$ticks" exact="(if @$C.$ticks then $C.$ticks else 0) + 1"/>
+        <set_value name="$rs" exact="''"/>
+        <set_value name="$rmsg" exact="''"/>
+        <set_value name="$wait" exact="0s"/>
+        <set_value name="$hold" exact="false"/>
+        <do_if value="$C.$ticks gt 90">
+          <set_value name="$rs" exact="'FAIL'"/>
+          <set_value name="$rmsg" exact="'超时：卡在第 %s 步（可能是脚本报错，看 debuglog 里这一行前后的 =ERROR=）'.[$ph]"/>
+        </do_if>
+        <do_elseif value="$T.$n == 'env'"><include_actions ref="T_Env"/></do_elseif>
+        <do_elseif value="$T.$n == 'data'"><include_actions ref="T_Data"/></do_elseif>
+        <do_elseif value="$T.$n == 'chat'"><include_actions ref="T_Chat"/></do_elseif>
+        <do_elseif value="$T.$n == 'rename'"><include_actions ref="T_Rename"/></do_elseif>
+        <do_elseif value="$T.$n == 'tradeware'"><include_actions ref="T_Tradeware"/></do_elseif>
+        <do_elseif value="$T.$n == 'offers'"><include_actions ref="T_Offers"/></do_elseif>
+        <do_elseif value="$T.$n == 'grade'"><include_actions ref="T_Grade"/></do_elseif>
+        <do_elseif value="$T.$n == 'traderule'"><include_actions ref="T_TradeRule"/></do_elseif>
+        <do_elseif value="$T.$n == 'discount'"><include_actions ref="T_Discount"/></do_elseif>
+        <do_elseif value="$T.$n == 'fund'"><include_actions ref="T_Fund"/></do_elseif>
+        <do_elseif value="$T.$n == 'commander'"><include_actions ref="T_Commander"/></do_elseif>
+        <do_elseif value="$T.$n == 'cargo'"><include_actions ref="T_Cargo"/></do_elseif>
+        <do_elseif value="$T.$n == 'sellquote'"><include_actions ref="T_SellQuote"/></do_elseif>
+        <do_elseif value="$T.$n == 'blueprint'"><include_actions ref="T_Blueprint"/></do_elseif>
+        <do_elseif value="$T.$n == 'meeting'"><include_actions ref="T_Meeting"/></do_elseif>
+        <do_elseif value="$T.$n == 'report'"><include_actions ref="T_Report"/></do_elseif>
+        <do_elseif value="$T.$n == 'reportoff'"><include_actions ref="T_ReportOff"/></do_elseif>
+        <do_elseif value="$T.$n == 'watchdog'"><include_actions ref="T_Watchdog"/></do_elseif>
+        <do_elseif value="$T.$n == 'missions'"><include_actions ref="T_Missions"/></do_elseif>
+        <do_elseif value="$T.$n == 'routes'"><include_actions ref="T_Routes"/></do_elseif>
+        <do_elseif value="$T.$n == 'crew'"><include_actions ref="T_Crew"/></do_elseif>
+        <do_elseif value="$T.$n == 'buyships'"><include_actions ref="T_BuyShips"/></do_elseif>
+        <do_else>
+          <set_value name="$rs" exact="'FAIL'"/>
+          <set_value name="$rmsg" exact="'未知测试项'"/>
+        </do_else>
+
+        <do_if value="$rs != ''">
+          <include_actions ref="Res"/>
+        </do_if>
+        <do_elseif value="$hold">
+          <set_value name="Globals.$Wait" exact="player.age + 1s"/>
+        </do_elseif>
+        <do_else>
+          <set_value name="Globals.$Phase" exact="$ph + 1"/>
+          <set_value name="Globals.$Wait" exact="player.age + (if $wait gt 0s then $wait else 1s)"/>
+        </do_else>
+      </do_else>
+    </actions>
+  </cue>
+
+  <!-- ========== 公用 ========== -->
+
+  <library name="Res">
+    <actions>
+      <set_value name="$tname" exact="'%s'.[$T.$n] + (if @$T.$text then '「%s」'.[$T.$text] else '')"/>
+      <append_to_list name="Globals.$Results" exact="table[$t = $tname, $rs = $rs, $msg = '%s'.[$rmsg]]"/>
+      <debug_text text="'AI_Comms TEST %s %s: %s'.[$rs, $tname, $rmsg]" filter="general"/>
+      <signal_cue_instantly cue="md.Chat_Window_API.Print" param="'[自检] %s %s：%s'.[$rs, $tname, $rmsg]"/>
+      <do_if value="$rs == 'PASS'">
+        <set_value name="Globals.$NPass" operation="add"/>
+      </do_if>
+      <do_elseif value="$rs == 'FAIL'">
+        <set_value name="Globals.$NFail" operation="add"/>
+      </do_elseif>
+      <do_elseif value="$rs == 'SKIP'">
+        <set_value name="Globals.$NSkip" operation="add"/>
+      </do_elseif>
+      <do_else>
+        <set_value name="Globals.$NInfo" operation="add"/>
+      </do_else>
+      <set_value name="Globals.$Idx" operation="add"/>
+      <set_value name="Globals.$Phase" exact="0"/>
+      <set_value name="Globals.$Ctx" exact="table[]"/>
+      <set_value name="Globals.$Wait" exact="player.age + 1s"/>
+    </actions>
+  </library>
+
+  <library name="Finish">
+    <actions>
+      <set_value name="Globals.$Run" exact="false"/>
+      <set_value name="md.AI_Comms.Globals.$Target" exact="null"/>
+      <set_value name="md.AI_Comms.Globals.$TargetRole" exact="null"/>
+      <set_value name="md.AI_Comms.Globals.$Meeting" exact="null"/>
+      <set_value name="md.AI_Comms_UI.Globals.$Plan" exact="null"/>
+      <set_value name="md.AI_Comms_UI.Globals.$Lines" exact="[]"/>
+      <set_value name="player.entity.$ai_comms_mode" exact="if @Globals.$SavedMode then Globals.$SavedMode else 'auto'"/>
+      <set_value name="md.AI_Comms_Gov.Globals.$Auto" exact="if Globals.$GovAuto? and Globals.$GovAuto == false then false else true"/>
+      <set_value name="Globals.$PrepGovAuto" exact="null"/>
+      <set_value name="$fails" exact="''"/>
+      <do_for_each name="$r" in="Globals.$Results">
+        <do_if value="$r.$rs == 'FAIL'">
+          <set_value name="$fails" exact="$fails + (if $fails != '' then '、' else '') + $r.$t"/>
+        </do_if>
+      </do_for_each>
+      <debug_text text="'AI_Comms TEST DONE pass %s fail %s skip %s info %s; failed: %s'.[Globals.$NPass, Globals.$NFail, Globals.$NSkip, Globals.$NInfo, $fails]" filter="general"/>
+      <signal_cue_instantly cue="md.Chat_Window_API.Print"
+        param="'[自检] 完成：通过 %s，失败 %s，跳过 %s，信息 %s。%s'.[Globals.$NPass, Globals.$NFail, Globals.$NSkip, Globals.$NInfo, (if $fails != '' then '失败的：' + $fails else '全部正常')]"/>
+      <show_notification text="'[AI通讯] 自检完成：通过 %s，失败 %s，跳过 %s（详情在聊天窗口/日志）'.[Globals.$NPass, Globals.$NFail, Globals.$NSkip]"/>
+    </actions>
+  </library>
+
+  <!-- 把 $titems 当成 AI 给出的计划交出去；面板上出现计划后 Exec_Plan 模拟点“执行” -->
+  <library name="Send_Plan">
+    <actions>
+      <set_value name="md.AI_Comms_UI.Globals.$Plan" exact="null"/>
+      <set_value name="md.AI_Comms_UI.Globals.$Lines" exact="[]"/>
+      <set_value name="Globals.$Out" exact="[]"/>
+      <signal_cue_instantly cue="md.AI_Comms_Fleet.Receive_Plan" param="table[$plan = table[$type = 'plan', $items = $titems], $from = Globals.$From]"/>
+      <set_value name="$wait" exact="5s"/>
+    </actions>
+  </library>
+
+  <library name="Exec_Plan">
+    <actions>
+      <set_value name="$plok" exact="@md.AI_Comms_UI.Globals.$Plan.$items.count gt 0"/>
+      <do_if value="$plok">
+        <signal_cue_instantly cue="md.AI_Comms_UI.On_Plan_Exec"/>
+        <set_value name="$wait" exact="3s"/>
+      </do_if>
+      <do_else>
+        <include_actions ref="Ui_Text"/>
+        <set_value name="$rs" exact="'FAIL'"/>
+        <set_value name="$rmsg" exact="'计划没生成：' + $utext"/>
+      </do_else>
+    </actions>
+  </library>
+
+  <library name="Cancel_Plan">
+    <actions>
+      <do_if value="@md.AI_Comms_UI.Globals.$Plan">
+        <signal_cue_instantly cue="md.AI_Comms_UI.On_Plan_Cancel"/>
+      </do_if>
+    </actions>
+  </library>
+
+  <library name="Out_Text">
+    <actions>
+      <set_value name="$otext" exact="''"/>
+      <do_for_each name="$ol" in="if @Globals.$Out then Globals.$Out else []">
+        <set_value name="$otext" exact="$otext + (if $otext != '' then ' | ' else '') + '%s'.[$ol]"/>
+      </do_for_each>
+    </actions>
+  </library>
+
+  <library name="Out_Has">
+    <!-- $want：执行结果里有没有这一句（完全相等） -->
+    <actions>
+      <set_value name="$has" exact="false"/>
+      <do_for_each name="$ol" in="if @Globals.$Out then Globals.$Out else []">
+        <do_if value="'%s'.[$ol] == $want or '%s'.[$ol] == (if @$want2 then $want2 else '')">
+          <set_value name="$has" exact="true"/>
+        </do_if>
+      </do_for_each>
+      <set_value name="$want2" exact="''"/>
+    </actions>
+  </library>
+
+  <library name="Ui_Text">
+    <actions>
+      <set_value name="$utext" exact="''"/>
+      <set_value name="$ul" exact="if @md.AI_Comms_UI.Globals.$Lines then md.AI_Comms_UI.Globals.$Lines else []"/>
+      <do_for_each name="$u" in="$ul" counter="$ui">
+        <do_if value="$ui gt $ul.count - 3">
+          <set_value name="$utext" exact="$utext + (if $utext != '' then ' | ' else '') + '%s'.[@$u.$text]"/>
+        </do_if>
+      </do_for_each>
+      <do_if value="$utext == ''">
+        <set_value name="$utext" exact="'（面板上没有任何提示）'"/>
+      </do_if>
+    </actions>
+  </library>
+
+  <library name="Need_Station">
+    <actions>
+      <set_value name="$st" exact="Globals.$Station"/>
+      <do_if value="not @$st.exists or not $st.isplayerowned">
+        <set_value name="$rs" exact="'SKIP'"/>
+        <set_value name="$rmsg" exact="'没有运营中的自己的空间站'"/>
+      </do_if>
+    </actions>
+  </library>
+
+  <!-- ========== 测试项 ========== -->
+
+  <library name="T_Env">
+    <actions>
+      <find_ship_by_true_owner name="$es" faction="faction.player" space="player.galaxy" multiple="true"/>
+      <find_station_by_true_owner name="$est" faction="faction.player" space="player.galaxy" multiple="true" checkoperational="false"/>
+      <set_value name="$rs" exact="'INFO'"/>
+      <set_value name="$rmsg" exact="'余额 %s Cr，船 %s 艘，站 %s 座，总督%s，原模式 %s；测试船 %s（%s），测试站 %s，停在船坞的船 %s'.[
+        (player.money / 1Cr)i, $es.count, $est.count, (if @md.AI_Comms_Gov.Globals.$On then '在任' else '没在任'), Globals.$SavedMode,
+        (if @Globals.$Ship.exists then '%s %s'.[Globals.$Ship.knownname, Globals.$Ship.idcode] else '无'),
+        (if Globals.$ShipIdle then '闲着' else '不闲，编入/调出测试会跳过'),
+        (if @Globals.$Station.exists then Globals.$Station.knownname else '无'),
+        (if @Globals.$SellShip.exists then Globals.$SellShip.knownname else '无')]"/>
+    </actions>
+  </library>
+
+  <!-- AI 看到的资产数据（Collect_Own，和对话、总督用的是同一份） -->
+  <library name="T_Data">
+    <actions>
+      <set_value name="$obj" exact="if @Globals.$Station.exists then Globals.$Station else Globals.$Ship"/>
+      <do_if value="not @$obj.exists">
+        <set_value name="$rs" exact="'SKIP'"/>
+        <set_value name="$rmsg" exact="'没有自己的船或站'"/>
+      </do_if>
+      <do_else>
+        <set_value name="$world" exact="table[]"/>
+        <include_actions ref="md.AI_Comms.Collect_Own"/>
+        <set_value name="$wo" exact="@$world.$own"/>
+        <set_value name="$rs" exact="''"/>
+        <set_value name="$hold" exact="false"/>
+        <set_value name="$wait" exact="0s"/>
+        <do_if value="not $wo">
+          <set_value name="$rs" exact="'FAIL'"/>
+          <set_value name="$rmsg" exact="'Collect_Own 没有产出 world.own'"/>
+        </do_if>
+        <do_else>
+          <set_value name="$okl" exact="(typeof $wo.$stations) == datatype.list and (typeof $wo.$fleet) == datatype.list
+            and (typeof $wo.$routes) == datatype.list and (typeof $wo.$tasks) == datatype.list"/>
+          <set_value name="$rs" exact="if $okl then 'PASS' else 'FAIL'"/>
+          <set_value name="$rmsg" exact="'AI 看到：站 %s 座、船 %s 艘、长期路线 %s 条、委托 %s 个、舰队 %s 支（字段齐全 %s）'.[
+            @$wo.$stations.count, @$wo.$fleet.count, @$wo.$routes.count, @$wo.$tasks.count, @$wo.$fleets.count, $okl]"/>
+        </do_else>
+      </do_else>
+    </actions>
+  </library>
+
+  <!-- 对话（离线大脑）：说一句，等回复 -->
+  <library name="T_Chat">
+    <actions>
+      <do_if value="$ph == 0">
+        <set_value name="$cobj" exact="null"/>
+        <set_value name="$crole" exact="null"/>
+        <do_if value="$T.$who == 'ship'">
+          <set_value name="$cobj" exact="Globals.$Ship"/>
+        </do_if>
+        <do_elseif value="$T.$who == 'station'">
+          <set_value name="$cobj" exact="Globals.$Station"/>
+        </do_elseif>
+        <do_elseif value="@md.AI_Comms_Gov.Globals.$On">
+          <set_value name="$cobj" exact="@md.AI_Comms_Gov.Globals.$Station"/>
+          <set_value name="$crole" exact="'governor'"/>
+        </do_elseif>
+        <do_if value="not @$cobj.exists">
+          <set_value name="$rs" exact="'SKIP'"/>
+          <set_value name="$rmsg" exact="if $T.$who == 'gov' then '总督没在任' else '没有合适的对象'"/>
+        </do_if>
+        <do_elseif value="@md.AI_Comms.Globals.$Busy">
+          <!-- 别的请求（比如总督巡视）还在路上，等一下 -->
+          <set_value name="$hold" exact="true"/>
+        </do_elseif>
+        <do_else>
+          <set_value name="md.AI_Comms.Globals.$Target" exact="$cobj"/>
+          <set_value name="md.AI_Comms.Globals.$TargetRole" exact="$crole"/>
+          <set_value name="md.AI_Comms_UI.Globals.$Lines" exact="[]"/>
+          <set_value name="md.AI_Comms_UI.Globals.$Plan" exact="null"/>
+          <set_value name="$C.$deadline" exact="player.age + 25s"/>
+          <signal_cue_instantly cue="md.AI_Comms.Panel_Say" param="$T.$text"/>
+          <set_value name="$wait" exact="2s"/>
+        </do_else>
+      </do_if>
+      <do_elseif value="$ph == 1">
+        <set_value name="$npct" exact="''"/>
+        <do_for_each name="$l" in="if @md.AI_Comms_UI.Globals.$Lines then md.AI_Comms_UI.Globals.$Lines else []">
+          <do_if value="@$l.$who == 'npc'">
+            <set_value name="$npct" exact="'%s：%s'.[@$l.$speaker, @$l.$text]"/>
+          </do_if>
+        </do_for_each>
+        <do_if value="$npct == '' and player.age lt $C.$deadline">
+          <set_value name="$hold" exact="true"/>
+        </do_if>
+        <do_else>
+          <set_value name="$hadplan" exact="@md.AI_Comms_UI.Globals.$Plan.$items.count gt 0"/>
+          <!-- 先断开对象再取消计划：免得“计划已取消”的回执又发给这艘船 -->
+          <set_value name="md.AI_Comms.Globals.$Target" exact="null"/>
+          <set_value name="md.AI_Comms.Globals.$TargetRole" exact="null"/>
+          <include_actions ref="Cancel_Plan"/>
+          <do_if value="$npct != ''">
+            <set_value name="$rs" exact="'PASS'"/>
+            <set_value name="$rmsg" exact="$npct + (if $hadplan then '（还出了计划，已取消没执行）' else '')"/>
+          </do_if>
+          <do_else>
+            <include_actions ref="Ui_Text"/>
+            <set_value name="$rs" exact="'FAIL'"/>
+            <set_value name="$rmsg" exact="'25 秒内没收到回复；面板：' + $utext"/>
+          </do_else>
+          <set_value name="md.AI_Comms.Globals.$Target" exact="null"/>
+          <set_value name="md.AI_Comms.Globals.$TargetRole" exact="null"/>
+        </do_else>
+      </do_elseif>
+    </actions>
+  </library>
+
+  <library name="T_Rename">
+    <actions>
+      <set_value name="$sh" exact="Globals.$Ship"/>
+      <do_if value="not @$sh.exists">
+        <set_value name="$rs" exact="'SKIP'"/>
+        <set_value name="$rmsg" exact="'没有可用的船'"/>
+      </do_if>
+      <do_elseif value="$ph == 0">
+        <set_value name="$C.$old" exact="'%s'.[$sh.knownname]"/>
+        <set_value name="$titems" exact="[table[$kind = 'rename', $tkind = 'ship', $target = '%s'.[$sh.idcode], $name = 'AI自检改名']]"/>
+        <include_actions ref="Send_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 1">
+        <include_actions ref="Exec_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 2">
+        <set_value name="$now" exact="'%s'.[$sh.knownname]"/>
+        <set_object_name object="$sh" name="$C.$old"/>
+        <include_actions ref="Out_Text"/>
+        <set_value name="$rs" exact="if $now == 'AI自检改名' then 'PASS' else 'FAIL'"/>
+        <set_value name="$rmsg" exact="'改名后读回「%s」，已改回「%s」；执行结果：%s'.[$now, $C.$old, $otext]"/>
+      </do_elseif>
+    </actions>
+  </library>
+
+  <!-- 额外贸易商品：加进去 → 读回 → 移出 → 读回 -->
+  <library name="T_Tradeware">
+    <actions>
+      <include_actions ref="Need_Station"/>
+      <do_if value="$rs != ''"/>
+      <do_elseif value="$ph == 0">
+        <set_value name="$C.$w" exact="null"/>
+        <do_for_each name="$wid" in="['water', 'foodrations', 'medicalsupplies', 'hullparts', 'claytronics', 'microchips', 'refinedmetals', 'graphene', 'siliconwafers', 'energycells']">
+          <set_value name="$w" exact="@ware.{$wid}"/>
+          <do_if value="not $C.$w and $w and not @$st.products.{$w}.exists and not @$st.resources.{$w}.exists and not @$st.tradewares.{$w}.exists">
+            <set_value name="$C.$w" exact="$w"/>
+          </do_if>
+        </do_for_each>
+        <do_if value="not $C.$w">
+          <set_value name="$rs" exact="'SKIP'"/>
+          <set_value name="$rmsg" exact="'找不到能当额外贸易商品试的货'"/>
+        </do_if>
+        <do_else>
+          <set_value name="$titems" exact="[table[$kind = 'tradeware', $station = '%s'.[$st.idcode], $ware = '%s'.[$C.$w.id], $buy = true, $sell = true, $lock_price = false]]"/>
+          <include_actions ref="Send_Plan"/>
+        </do_else>
+      </do_elseif>
+      <do_elseif value="$ph == 1">
+        <include_actions ref="Exec_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 2">
+        <include_actions ref="Out_Text"/>
+        <set_value name="$C.$o1" exact="$otext"/>
+        <set_value name="$C.$added" exact="@$st.tradewares.{$C.$w}.exists"/>
+        <do_if value="not $C.$added">
+          <set_value name="$rs" exact="'FAIL'"/>
+          <set_value name="$rmsg" exact="'加了 %s 但站上读不到；执行结果：%s'.[$C.$w.name, $otext]"/>
+        </do_if>
+        <do_else>
+          <set_value name="$titems" exact="[table[$kind = 'tradeware_remove', $station = '%s'.[$st.idcode], $ware = '%s'.[$C.$w.id]]]"/>
+          <include_actions ref="Send_Plan"/>
+        </do_else>
+      </do_elseif>
+      <do_elseif value="$ph == 3">
+        <include_actions ref="Exec_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 4">
+        <include_actions ref="Out_Text"/>
+        <set_value name="$gone" exact="not @$st.tradewares.{$C.$w}.exists"/>
+        <set_value name="$rs" exact="if $gone then 'PASS' else 'FAIL'"/>
+        <set_value name="$rmsg" exact="'%s：加入后读回有、移出后读回%s；%s / %s'.[$C.$w.name, (if $gone then '没了' else '还在'), $C.$o1, $otext]"/>
+      </do_elseif>
+    </actions>
+  </library>
+
+  <!-- 对外交易开关：关 → 开（游戏读不回这个开关，只核对执行结果那句话） -->
+  <library name="T_Offers">
+    <actions>
+      <include_actions ref="Need_Station"/>
+      <do_if value="$rs != ''"/>
+      <do_elseif value="$ph == 0">
+        <set_value name="$titems" exact="[table[$kind = 'station_offers', $station = '%s'.[$st.idcode], $enabled = false]]"/>
+        <include_actions ref="Send_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 1">
+        <include_actions ref="Exec_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 2">
+        <set_value name="$want" exact="'（%s 对外交易已关闭）'.[$st.knownname]"/>
+        <set_value name="$want2" exact="'[External trade at %s is now off]'.[$st.knownname]"/>
+        <include_actions ref="Out_Has"/>
+        <set_value name="$C.$h1" exact="$has"/>
+        <include_actions ref="Out_Text"/>
+        <set_value name="$C.$o1" exact="$otext"/>
+        <set_value name="$titems" exact="[table[$kind = 'station_offers', $station = '%s'.[$st.idcode], $enabled = true]]"/>
+        <include_actions ref="Send_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 3">
+        <include_actions ref="Exec_Plan"/>
+        <do_if value="$rs != ''">
+          <!-- 打开那一步失败了：直接打开，别让站一直关着 -->
+          <set_tradeoffers_enabled object="$st" enabled="true"/>
+        </do_if>
+      </do_elseif>
+      <do_elseif value="$ph == 4">
+        <set_value name="$want" exact="'（%s 对外交易已开启）'.[$st.knownname]"/>
+        <set_value name="$want2" exact="'[External trade at %s is now on]'.[$st.knownname]"/>
+        <include_actions ref="Out_Has"/>
+        <include_actions ref="Out_Text"/>
+        <set_value name="$rs" exact="if $C.$h1 and $has then 'PASS' else 'FAIL'"/>
+        <set_value name="$rmsg" exact="'关：%s / 开：%s（游戏读不回这个开关，最后一定是开着的）'.[$C.$o1, $otext]"/>
+      </do_elseif>
+    </actions>
+  </library>
+
+  <library name="T_Grade">
+    <actions>
+      <include_actions ref="Need_Station"/>
+      <do_if value="$rs != ''"/>
+      <do_elseif value="$ph == 0">
+        <set_value name="$C.$g0" exact="@$st.moduleloadoutlevel"/>
+        <set_value name="$C.$raw0" exact="@$st.rawmoduleloadoutlevel"/>
+        <set_value name="$C.$tg" exact="if @$st.moduleloadoutlevel gt 0.8 then 0.1 else 1.0"/>
+        <set_value name="$titems" exact="[table[$kind = 'module_grade', $station = '%s'.[$st.idcode], $level = $C.$tg]]"/>
+        <include_actions ref="Send_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 1">
+        <include_actions ref="Exec_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 2">
+        <set_value name="$raw" exact="@$st.rawmoduleloadoutlevel"/>
+        <set_value name="$diff" exact="if $raw gt $C.$tg then $raw - $C.$tg else $C.$tg - $raw"/>
+        <do_if value="(typeof $C.$g0) != datatype.null">
+          <set_module_loadout_level object="$st" exact="$C.$g0"/>
+        </do_if>
+        <include_actions ref="Out_Text"/>
+        <set_value name="$rs" exact="if $raw ge 0 and $diff lt 0.06 then 'PASS' else 'FAIL'"/>
+        <set_value name="$rmsg" exact="'设成 %s，读回 %s（原来 %s / 未设置时 -1：%s），已改回 %s；%s'.[$C.$tg, $raw, $C.$g0, $C.$raw0, $C.$g0, $otext]"/>
+      </do_elseif>
+    </actions>
+  </library>
+
+  <!-- 交易限制：只限同势力 → 读回 → 对所有人开放 → 读回；再验证“只给一个方向”时另一个方向不被当成“没说” -->
+  <library name="T_TradeRule">
+    <actions>
+      <include_actions ref="Need_Station"/>
+      <do_if value="$rs != ''"/>
+      <do_elseif value="$ph == 0">
+        <set_value name="$C.$r0" exact="@$st.istraderestricted"/>
+        <set_value name="$titems" exact="[table[$kind = 'trade_rule', $station = '%s'.[$st.idcode], $buyown = true, $sellown = true]]"/>
+        <include_actions ref="Send_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 1">
+        <include_actions ref="Exec_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 2">
+        <set_value name="$C.$r1" exact="@$st.istraderestricted"/>
+        <include_actions ref="Out_Text"/>
+        <set_value name="$C.$o1" exact="$otext"/>
+        <set_value name="$titems" exact="[table[$kind = 'trade_rule', $station = '%s'.[$st.idcode], $buyown = false, $sellown = false]]"/>
+        <include_actions ref="Send_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 3">
+        <include_actions ref="Exec_Plan"/>
+        <do_if value="$rs != ''">
+          <set_trade_restrictions object="$st" buy="freeforall" sell="freeforall"/>
+        </do_if>
+      </do_elseif>
+      <do_elseif value="$ph == 4">
+        <set_value name="$C.$r2" exact="@$st.istraderestricted"/>
+        <include_actions ref="Out_Text"/>
+        <set_value name="$C.$o2" exact="$otext"/>
+        <!-- 只给“买”= 开放：计划里应该是 买已设、卖没设（以前 false 会被当成没说） -->
+        <set_value name="$titems" exact="[table[$kind = 'trade_rule', $station = '%s'.[$st.idcode], $buyown = false]]"/>
+        <include_actions ref="Send_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 5">
+        <set_value name="$pi" exact="@md.AI_Comms_UI.Globals.$Plan.$items.{1}"/>
+        <set_value name="$oneok" exact="@$pi.$buyset == true and @$pi.$sellset == false"/>
+        <include_actions ref="Cancel_Plan"/>
+        <!-- 原来就是“只限同势力”的，改回去 -->
+        <do_if value="$C.$r0">
+          <set_trade_restrictions object="$st" buy="owneronly" sell="owneronly"/>
+        </do_if>
+        <set_value name="$rs" exact="if $C.$r1 and not $C.$r2 and $oneok then 'PASS' else 'FAIL'"/>
+        <set_value name="$rmsg" exact="'原来只限同势力=%s（测完已恢复）；设限后读回 %s、开放后读回 %s（应为 true / false）；只给一个方向时识别%s。%s / %s'.[
+          $C.$r0, $C.$r1, $C.$r2, (if $oneok then '正确' else '错误'), $C.$o1, $C.$o2]"/>
+      </do_elseif>
+    </actions>
+  </library>
+
+  <!-- 折扣：给阿尔贡加 → 取消（游戏读不回别的势力的折扣，核对执行结果那句话） -->
+  <library name="T_Discount">
+    <actions>
+      <include_actions ref="Need_Station"/>
+      <do_if value="$rs != ''"/>
+      <do_elseif value="$ph == 0">
+        <set_value name="$titems" exact="[table[$kind = 'discount', $station = '%s'.[$st.idcode], $faction = 'argon', $amount = 10, $minutes = 5]]"/>
+        <include_actions ref="Send_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 1">
+        <include_actions ref="Exec_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 2">
+        <set_value name="$want" exact="'（已给 %s 在 %s 上加价格折扣：力度 %s，%s 分钟后失效）'.[faction.argon.name, $st.knownname, 10, 5]"/>
+        <set_value name="$want2" exact="'[Price discount added for %s at %s: strength %s, expires in %s minutes]'.[faction.argon.name, $st.knownname, 10, 5]"/>
+        <include_actions ref="Out_Has"/>
+        <set_value name="$C.$h1" exact="$has"/>
+        <include_actions ref="Out_Text"/>
+        <set_value name="$C.$o1" exact="$otext"/>
+        <set_value name="$titems" exact="[table[$kind = 'discount_remove', $station = '%s'.[$st.idcode], $faction = 'argon']]"/>
+        <include_actions ref="Send_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 3">
+        <include_actions ref="Exec_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 4">
+        <set_value name="$want" exact="'（已取消 %s 在 %s 上的价格折扣）'.[faction.argon.name, $st.knownname]"/>
+        <set_value name="$want2" exact="'[Cancelled the price discount for %s at %s]'.[faction.argon.name, $st.knownname]"/>
+        <include_actions ref="Out_Has"/>
+        <include_actions ref="Out_Text"/>
+        <set_value name="$rs" exact="if $C.$h1 and $has then 'PASS' else 'FAIL'"/>
+        <set_value name="$rmsg" exact="'加：%s / 取消：%s'.[$C.$o1, $otext]"/>
+      </do_elseif>
+    </actions>
+  </library>
+
+  <!-- 拨款：给站运营账户转 1000 Cr → 读回余额 → 转回来 -->
+  <library name="T_Fund">
+    <actions>
+      <include_actions ref="Need_Station"/>
+      <do_if value="$rs != ''"/>
+      <do_elseif value="$ph == 0 and player.money lt 5000Cr">
+        <set_value name="$rs" exact="'SKIP'"/>
+        <set_value name="$rmsg" exact="'余额不到 5000 Cr'"/>
+      </do_elseif>
+      <do_elseif value="$ph == 0">
+        <set_value name="$titems" exact="[table[$kind = 'fund', $station = '%s'.[$st.idcode], $part = 'ops', $amount = 1000]]"/>
+        <include_actions ref="Send_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 1">
+        <set_value name="$C.$m0" exact="$st.money"/>
+        <include_actions ref="Exec_Plan"/>
+        <set_value name="$wait" exact="1s"/>
+      </do_elseif>
+      <do_elseif value="$ph == 2">
+        <set_value name="$gain" exact="$st.money - $C.$m0"/>
+        <set_value name="$back" exact="0Cr"/>
+        <do_if value="$st.money ge 1000Cr and $gain ge 900Cr">
+          <set_value name="$mb" exact="player.money"/>
+          <transfer_money from="$st" to="faction.player" amount="1000Cr"/>
+          <set_value name="$back" exact="player.money - $mb"/>
+        </do_if>
+        <include_actions ref="Out_Text"/>
+        <set_value name="$rs" exact="if $gain ge 900Cr then 'PASS' else 'FAIL'"/>
+        <set_value name="$rmsg" exact="'站账户增加 %s Cr（应约 1000），已转回 %s Cr；%s'.[($gain / 1Cr)i, ($back / 1Cr)i, $otext]"/>
+      </do_elseif>
+    </actions>
+  </library>
+
+  <!-- 编入/调出：把闲船编到测试站名下 → 读回 → 调出 → 读回 -->
+  <library name="T_Commander">
+    <actions>
+      <include_actions ref="Need_Station"/>
+      <set_value name="$sh" exact="Globals.$Ship"/>
+      <do_if value="$rs != ''"/>
+      <do_elseif value="not @$sh.exists or not Globals.$ShipIdle">
+        <set_value name="$rs" exact="'SKIP'"/>
+        <set_value name="$rmsg" exact="'没有闲着、也没有上级的船（怕打乱你正在用的船）'"/>
+      </do_elseif>
+      <do_elseif value="$ph == 0">
+        <set_value name="$asg" exact="if @$sh.primarypurpose == purpose.trade then 'trade' else (if @$sh.primarypurpose == purpose.mine then 'mining' else 'defence')"/>
+        <set_value name="$C.$asg" exact="$asg"/>
+        <set_value name="$titems" exact="[table[$kind = 'commander', $ship = '%s'.[$sh.idcode], $commander = '%s'.[$st.idcode], $assignment = $asg]]"/>
+        <include_actions ref="Send_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 1">
+        <include_actions ref="Exec_Plan"/>
+        <set_value name="$wait" exact="15s"/>
+      </do_elseif>
+      <do_elseif value="$ph == 2">
+        <set_value name="$C.$c1" exact="@$sh.commander == $st"/>
+        <set_value name="$C.$a1" exact="if @$sh.assignment then '%s'.[$sh.assignment.name] else '无'"/>
+        <include_actions ref="Out_Text"/>
+        <set_value name="$C.$o1" exact="$otext"/>
+        <set_value name="$titems" exact="[table[$kind = 'commander', $ship = '%s'.[$sh.idcode], $commander = '']]"/>
+        <include_actions ref="Send_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 3">
+        <include_actions ref="Exec_Plan"/>
+        <do_if value="$rs != ''">
+          <remove_object_commander object="$sh"/>
+        </do_if>
+      </do_elseif>
+      <do_elseif value="$ph == 4">
+        <set_value name="$c2" exact="not @$sh.commander"/>
+        <include_actions ref="Out_Text"/>
+        <set_value name="$rs" exact="if $C.$c1 and $c2 then 'PASS' else 'FAIL'"/>
+        <set_value name="$rmsg" exact="'编入后上级是测试站=%s（身份 %s，要求 %s），调出后没上级=%s；%s / %s'.[$C.$c1, $C.$a1, $C.$asg, $c2, $C.$o1, $otext]"/>
+      </do_elseif>
+    </actions>
+  </library>
+
+  <!-- 货物转移：两艘停在一起的船，A 给 B 一个单位 → 读回 → 再转回来 -->
+  <!-- 开发用：走正常买船流程（真扣钱）订 2 艘最便宜的小型货船，给转货/调上级等测试备船 -->
+  <library name="T_BuyShips">
+    <actions>
+      <do_if value="$ph == 0">
+        <set_value name="$obj" exact="if @Globals.$Station.exists then Globals.$Station else Globals.$Ship"/>
+        <set_value name="$world" exact="table[]"/>
+        <include_actions ref="md.AI_Comms.Collect_Own"/>
+        <set_value name="$C.$m0" exact="player.money"/>
+        <set_value name="$pidx" exact="0"/>
+        <set_value name="$pid" exact="''"/>
+        <set_value name="$pprice" exact="0"/>
+        <set_value name="$C.$pm" exact="false"/>
+        <do_for_each name="$y" in="if @$world.$own.$yards then $world.$own.$yards else []" counter="$yi">
+          <do_for_each name="$sh" in="$y.$ships">
+            <do_if value="[
+              'ship_arg_s_trans_container_01_a', 'ship_par_s_trans_container_01_a', 'ship_tel_s_trans_container_01_a',
+              'ship_bor_s_trans_container_01_a', 'ship_arg_s_trans_container_02_a', 'ship_par_s_trans_container_02_a',
+              'ship_arg_m_trans_container_01_a', 'ship_arg_m_trans_container_02_a', 'ship_par_m_trans_container_01_a',
+              'ship_tel_m_trans_container_01_a'
+            ].indexof.{'%s'.[$sh.$id]} gt 0">
+              <set_value name="$ism" exact="[
+                'ship_arg_m_trans_container_01_a', 'ship_arg_m_trans_container_02_a', 'ship_par_m_trans_container_01_a',
+                'ship_tel_m_trans_container_01_a'].indexof.{'%s'.[$sh.$id]} gt 0"/>
+              <!-- 调船员测试要有船员舱位的 M 级货船，优先买 M -->
+              <do_if value="$pidx == 0 or ($ism and not $C.$pm) or ($yi == $pidx and $ism == $C.$pm and $sh.$price lt $pprice)">
+                <set_value name="$C.$pm" exact="$ism"/>
+                <set_value name="$pidx" exact="$yi"/>
+                <set_value name="$pid" exact="'%s'.[$sh.$id]"/>
+                <set_value name="$pprice" exact="$sh.$price"/>
+              </do_if>
+            </do_if>
+          </do_for_each>
+        </do_for_each>
+        <do_if value="$pidx == 0">
+          <set_value name="$rs" exact="'SKIP'"/>
+          <set_value name="$rmsg" exact="'附近没有能造小型货船的船坞（或没有已知的船坞）'"/>
+        </do_if>
+        <do_else>
+          <set_value name="$C.$pid" exact="$pid"/>
+          <set_value name="$titems" exact="[table[$kind = 'buy', $yard = $pidx, $ship = $pid, $count = 2, $grade = 'low']]"/>
+          <include_actions ref="Send_Plan"/>
+        </do_else>
+      </do_if>
+      <do_elseif value="$ph == 1">
+        <include_actions ref="Exec_Plan"/>
+        <set_value name="$wait" exact="4s"/>
+      </do_elseif>
+      <do_elseif value="$ph == 2">
+        <include_actions ref="Out_Text"/>
+        <set_value name="$spent" exact="(($C.$m0 - player.money) / 1Cr)i"/>
+        <set_value name="$rs" exact="if $spent gt 0 then 'PASS' else 'FAIL'"/>
+        <set_value name="$rmsg" exact="'订购 %s ×2，扣款 %s Cr（造好要几分钟）：%s'.[$C.$pid, $spent, $otext]"/>
+      </do_elseif>
+    </actions>
+  </library>
+
+  <library name="T_Cargo">
+    <actions>
+      <do_if value="$ph == 0">
+        <set_value name="$C.$a" exact="null"/>
+        <find_ship_by_true_owner name="$cs" faction="faction.player" space="player.galaxy" multiple="true"/>
+        <set_value name="$docked" exact="[]"/>
+        <do_for_each name="$s" in="$cs">
+          <do_if value="$docked.count lt 40 and $s != player.occupiedship and @$s.dock.container">
+            <append_to_list name="$docked" exact="$s"/>
+          </do_if>
+        </do_for_each>
+        <do_for_each name="$a" in="$docked">
+          <do_if value="not $C.$a">
+            <do_for_each name="$b" in="$docked">
+              <do_if value="not $C.$a and $b != $a and $b.dock.container == $a.dock.container">
+                <do_for_each name="$w" in="$a.cargo.list">
+                  <do_if value="not $C.$a and @$a.cargo.{$w}.count ge 1 and @$b.cargo.{$w}.free ge 1">
+                    <set_value name="$C.$a" exact="$a"/>
+                    <set_value name="$C.$b" exact="$b"/>
+                    <set_value name="$C.$w" exact="$w"/>
+                  </do_if>
+                </do_for_each>
+              </do_if>
+            </do_for_each>
+          </do_if>
+        </do_for_each>
+        <do_if value="not $C.$a">
+          <set_value name="$rs" exact="'SKIP'"/>
+          <set_value name="$rmsg" exact="'没有两艘停在同一处、一艘有货另一艘有空位的自己的船'"/>
+        </do_if>
+        <do_else>
+          <set_value name="$C.$b0" exact="@$C.$b.cargo.{$C.$w}.count"/>
+          <set_value name="$titems" exact="[table[$kind = 'cargo', $from = '%s'.[$C.$a.idcode], $to = '%s'.[$C.$b.idcode], $ware = '%s'.[$C.$w.id], $amount = 1]]"/>
+          <include_actions ref="Send_Plan"/>
+        </do_else>
+      </do_if>
+      <do_elseif value="$ph == 1">
+        <include_actions ref="Exec_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 2">
+        <set_value name="$C.$b1" exact="@$C.$b.cargo.{$C.$w}.count"/>
+        <include_actions ref="Out_Text"/>
+        <set_value name="$C.$o1" exact="$otext"/>
+        <set_value name="$titems" exact="[table[$kind = 'cargo', $from = '%s'.[$C.$b.idcode], $to = '%s'.[$C.$a.idcode], $ware = '%s'.[$C.$w.id], $amount = 1]]"/>
+        <include_actions ref="Send_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 3">
+        <include_actions ref="Exec_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 4">
+        <set_value name="$b2" exact="@$C.$b.cargo.{$C.$w}.count"/>
+        <include_actions ref="Out_Text"/>
+        <set_value name="$rs" exact="if $C.$b1 == $C.$b0 + 1 and $b2 == $C.$b0 then 'PASS' else 'FAIL'"/>
+        <set_value name="$rmsg" exact="'%s → %s 的 %s：接收船 %s → %s → %s（应 +1 再还原）；%s / %s'.[$C.$a.knownname, $C.$b.knownname, $C.$w.name, $C.$b0, $C.$b1, $b2, $C.$o1, $otext]"/>
+      </do_elseif>
+    </actions>
+  </library>
+
+  <!-- 卖船报价（只报价、不卖）：验证传给 Lua 的是游戏对象、船坞估值能拿到 -->
+  <library name="T_SellQuote">
+    <actions>
+      <set_value name="$sh" exact="Globals.$SellShip"/>
+      <do_if value="$ph == 0 and not (@$sh.dock.container.shiptrader)">
+        <set_value name="$sh" exact="null"/>
+        <find_ship_by_true_owner name="$fs2" faction="faction.player" space="player.galaxy" multiple="true"/>
+        <do_for_each name="$s2" in="$fs2">
+          <do_if value="not $sh and $s2 != player.occupiedship and @$s2.dock.container.shiptrader and @$s2.dock.container.canbuildships">
+            <set_value name="$sh" exact="$s2"/>
+          </do_if>
+        </do_for_each>
+        <set_value name="Globals.$SellShip" exact="$sh"/>
+      </do_if>
+      <do_if value="not @$sh.exists">
+        <set_value name="$rs" exact="'SKIP'"/>
+        <set_value name="$rmsg" exact="'没有停在船坞/码头（有船舶交易商）的船；想测就把一艘船停到自己或 NPC 的船坞再跑'"/>
+      </do_if>
+      <do_elseif value="$ph == 0">
+        <set_value name="$titems" exact="[table[$kind = 'sell_ship', $ship = '%s'.[$sh.idcode]]]"/>
+        <include_actions ref="Send_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 1">
+        <set_value name="$pi" exact="@md.AI_Comms_UI.Globals.$Plan.$items.{1}"/>
+        <include_actions ref="Ui_Text"/>
+        <include_actions ref="Cancel_Plan"/>
+        <do_if value="not $pi">
+          <set_value name="$rs" exact="'FAIL'"/>
+          <set_value name="$rmsg" exact="'没出计划：' + $utext"/>
+        </do_if>
+        <do_else>
+          <set_value name="$rs" exact="if @$pi.$exact and @$pi.$unit gt 0Cr then 'PASS' else 'FAIL'"/>
+          <set_value name="$rmsg" exact="'%s 在 %s 的船坞报价 %s Cr（只报价，已取消，没卖）'.[$sh.knownname, @$sh.dock.container.knownname, (@$pi.$unit / 1Cr)i]"/>
+        </do_else>
+      </do_elseif>
+    </actions>
+  </library>
+
+  <!-- 蓝图：Lua 列出可买的 → 计划报价；full 模式真买最便宜的一张 -->
+  <library name="T_Blueprint">
+    <actions>
+      <do_if value="$ph == 0">
+        <set_value name="Globals.$BP" exact="null"/>
+        <raise_lua_event name="'AIComms.TestBP'"/>
+        <set_value name="$wait" exact="3s"/>
+      </do_if>
+      <do_elseif value="$ph == 1">
+        <do_if value="not @Globals.$BP">
+          <set_value name="$rs" exact="'FAIL'"/>
+          <set_value name="$rmsg" exact="'Lua 没回话（ui/ai_comms.lua 没更新？要完全重启游戏）'"/>
+        </do_if>
+        <do_elseif value="@Globals.$BP.$ok != 1">
+          <set_value name="$rs" exact="'FAIL'"/>
+          <set_value name="$rmsg" exact="'Lua 查蓝图出错：%s'.[@Globals.$BP.$reason]"/>
+        </do_elseif>
+        <do_elseif value="not @Globals.$BP.$list.count">
+          <set_value name="$rs" exact="'SKIP'"/>
+          <set_value name="$rmsg" exact="'没有能买的模块蓝图（已拥有 %s 张，可买目录 %s 张；可能都买了或缺许可证）'.[@Globals.$BP.$owned, @Globals.$BP.$total]"/>
+        </do_elseif>
+        <do_else>
+          <set_value name="$C.$bp" exact="Globals.$BP.$list.{1}"/>
+          <set_value name="$titems" exact="[table[$kind = 'blueprint', $wares = ['%s'.[$C.$bp.$id]]]]"/>
+          <include_actions ref="Send_Plan"/>
+        </do_else>
+      </do_elseif>
+      <do_elseif value="$ph == 2">
+        <set_value name="$pi" exact="@md.AI_Comms_UI.Globals.$Plan.$items.{1}"/>
+        <set_value name="$C.$qok" exact="@$pi.$bpok and @$pi.$total gt 0Cr"/>
+        <set_value name="$C.$qtotal" exact="if @$pi.$total then ($pi.$total / 1Cr)i else 0"/>
+        <set_value name="$C.$qline" exact="'%s（%s 卖），Lua 目录价 %s Cr，计划报价 %s Cr'.[@$C.$bp.$name, @$C.$bp.$fac, @$C.$bp.$price, $C.$qtotal]"/>
+        <do_if value="not $C.$qok">
+          <include_actions ref="Ui_Text"/>
+          <include_actions ref="Cancel_Plan"/>
+          <set_value name="$rs" exact="'FAIL'"/>
+          <set_value name="$rmsg" exact="'报价失败：' + $C.$qline + '；' + $utext"/>
+        </do_if>
+        <do_elseif value="not Globals.$Full">
+          <include_actions ref="Cancel_Plan"/>
+          <set_value name="$rs" exact="'PASS'"/>
+          <set_value name="$rmsg" exact="$C.$qline + '（只报价没买；/aitest full 会真买）'"/>
+        </do_elseif>
+        <do_else>
+          <set_value name="$C.$m0" exact="player.money"/>
+          <include_actions ref="Exec_Plan"/>
+        </do_else>
+      </do_elseif>
+      <do_elseif value="$ph == 3">
+        <set_value name="$bw" exact="@ware.{$C.$bp.$id}"/>
+        <set_value name="$owned" exact="@player.blueprints.{$bw}.any.exists"/>
+        <set_value name="$spent" exact="(($C.$m0 - player.money) / 1Cr)i"/>
+        <include_actions ref="Out_Text"/>
+        <set_value name="$rs" exact="if $owned and $spent ge $C.$qtotal * 9 / 10 and $spent le $C.$qtotal * 11 / 10 + 1 then 'PASS' else 'FAIL'"/>
+        <set_value name="$rmsg" exact="'%s；买后拥有=%s，余额少了 %s Cr；%s'.[$C.$qline, $owned, $spent, $otext]"/>
+      </do_elseif>
+    </actions>
+  </library>
+
+  <!-- 多人会议：开会 → 状态在 → 散会 → 状态没了（以前设成 null 后还被当成在开会） -->
+  <library name="T_Meeting">
+    <actions>
+      <set_value name="$gst" exact="if @md.AI_Comms_Gov.Globals.$Station.exists then md.AI_Comms_Gov.Globals.$Station else Globals.$Station"/>
+      <do_if value="not @$gst.exists">
+        <set_value name="$rs" exact="'SKIP'"/>
+        <set_value name="$rmsg" exact="'没有总督府/空间站'"/>
+      </do_if>
+      <do_else>
+        <set_value name="md.AI_Comms.Globals.$TargetRole" exact="'governor'"/>
+        <signal_cue_instantly cue="md.AI_Comms_Actions.Execute" param="table[$action = table[$type = 'meeting', $subject = '自检'], $object = $gst]"/>
+        <set_value name="$m1" exact="@md.AI_Comms.Globals.$Meeting != null and @md.AI_Comms.Globals.$Meeting.$subject == '自检'"/>
+        <signal_cue_instantly cue="md.AI_Comms_Actions.Execute" param="table[$action = table[$type = 'meeting_end'], $object = $gst]"/>
+        <set_value name="$m2" exact="not @md.AI_Comms.Globals.$Meeting"/>
+        <set_value name="md.AI_Comms.Globals.$TargetRole" exact="null"/>
+        <set_value name="md.AI_Comms.Globals.$Meeting" exact="null"/>
+        <set_value name="$rs" exact="if $m1 and $m2 then 'PASS' else 'FAIL'"/>
+        <set_value name="$rmsg" exact="'开会后在开会=%s，散会后已结束=%s'.[$m1, $m2]"/>
+      </do_else>
+    </actions>
+  </library>
+
+  <library name="T_Report">
+    <actions>
+      <signal_cue_instantly cue="md.AI_Comms_Fleet.Report_Now"/>
+      <set_value name="$rn" exact="@md.AI_Comms_Fleet.Globals.$ReportNext"/>
+      <set_value name="$rs" exact="if $rn and $rn ge player.age + 23h then 'PASS' else 'FAIL'"/>
+      <set_value name="$rmsg" exact="'立刻生成了一份经营报告（左下角/聊天窗口），下一份在 %s 游戏小时后'.[(if $rn then (($rn - player.age) / 1h)i else -1)]"/>
+    </actions>
+  </library>
+
+  <!-- /reportoff 切两次：应该先变、再变回原样 -->
+  <library name="T_ReportOff">
+    <actions>
+      <set_value name="$v0" exact="not md.AI_Comms_Fleet.Globals.$ReportOn? or md.AI_Comms_Fleet.Globals.$ReportOn == true"/>
+      <signal_cue_instantly cue="md.AI_Comms.Panel_Say" param="'/reportoff'"/>
+      <set_value name="$v1" exact="not md.AI_Comms_Fleet.Globals.$ReportOn? or md.AI_Comms_Fleet.Globals.$ReportOn == true"/>
+      <signal_cue_instantly cue="md.AI_Comms.Panel_Say" param="'/reportoff'"/>
+      <set_value name="$v2" exact="not md.AI_Comms_Fleet.Globals.$ReportOn? or md.AI_Comms_Fleet.Globals.$ReportOn == true"/>
+      <set_value name="$rs" exact="if $v1 != $v0 and $v2 == $v0 then 'PASS' else 'FAIL'"/>
+      <set_value name="$rmsg" exact="'自动报告开着：原来 %s → 切一次 %s → 再切 %s（已还原）'.[$v0, $v1, $v2]"/>
+    </actions>
+  </library>
+
+  <library name="T_Watchdog">
+    <actions>
+      <set_value name="$on" exact="md.AI_Comms_Fleet.Globals.$CVFixOn?"/>
+      <set_value name="$cnt" exact="0"/>
+      <find_station_by_true_owner name="$ws" faction="faction.player" space="player.galaxy" multiple="true" checkoperational="false"/>
+      <set_value name="$stuck" exact="''"/>
+      <do_for_each name="$s" in="$ws">
+        <set_value name="$bm" exact="@$s.buildstorage.buildmodule"/>
+        <set_value name="$cv" exact="@$bm.constructionvessel"/>
+        <do_if value="@$cv.exists">
+          <set_value name="$cnt" operation="add"/>
+          <do_if value="not $cv.isdeployedconstructionvessel and @$cv.order.id != 'DeployToStation'">
+            <set_value name="$stuck" exact="$stuck + '%s(%s 的指令 %s) '.[$s.knownname, $cv.knownname, (if @$cv.order.id then $cv.order.id else '无')]"/>
+          </do_if>
+        </do_if>
+      </do_for_each>
+      <set_value name="$rs" exact="if not $on then 'INFO' else (if $stuck == '' then 'PASS' else 'INFO')"/>
+      <set_value name="$rmsg" exact="'建造船看护%s；挂着建造船的工地 %s 个；看起来卡住的：%s'.[(if $on then '已运行' else '还没运行（读档 90 秒后才开始，等会儿再测）'), $cnt, (if $stuck != '' then $stuck + '（看护每 2 分钟会处理）' else '无')]"/>
+    </actions>
+  </library>
+
+  <library name="T_Missions">
+    <actions>
+      <set_value name="$tl" exact="if md.AI_Comms_Missions.Globals.$ActiveTasks? then md.AI_Comms_Missions.Globals.$ActiveTasks else []"/>
+      <set_value name="$names" exact="''"/>
+      <do_for_each name="$m" in="$tl" counter="$mi">
+        <do_if value="$mi le 3">
+          <set_value name="$names" exact="$names + '%s '.[@$m.$title]"/>
+        </do_if>
+      </do_for_each>
+      <set_value name="$rs" exact="'INFO'"/>
+      <set_value name="$rmsg" exact="'登记中的进行中委托 %s 个 %s（想测“我有什么任务”就先接一个委托再跑）'.[$tl.count, $names]"/>
+    </actions>
+  </library>
+
+  <library name="T_Routes">
+    <actions>
+      <set_value name="$rn" exact="if md.AI_Comms_Fleet.Globals.$Routes? then md.AI_Comms_Fleet.Globals.$Routes.keys.count else 0"/>
+      <set_value name="$rs" exact="'INFO'"/>
+      <set_value name="$rmsg" exact="'长期贸易路线 %s 条（建路线要真实行情，自检不新建；Route_Tick 每 90 秒会自动续单）'.[$rn]"/>
+    </actions>
+  </library>
+
+  <!-- full：两艘停在一起的船之间调 1 名服务人员过去、再调回来 -->
+  <library name="T_Crew">
+    <actions>
+      <do_if value="$ph == 0">
+        <set_value name="$C.$a" exact="null"/>
+        <find_ship_by_true_owner name="$cs" faction="faction.player" space="player.galaxy" multiple="true"/>
+        <set_value name="$docked" exact="[]"/>
+        <do_for_each name="$s" in="$cs">
+          <do_if value="$docked.count lt 40 and $s != player.occupiedship and @$s.dock.container and @$s.people.count gt 0">
+            <append_to_list name="$docked" exact="$s"/>
+          </do_if>
+        </do_for_each>
+        <do_for_each name="$a" in="$docked">
+          <do_for_each name="$b" in="$docked">
+            <do_if value="not $C.$a and $b != $a and $b.dock.container == $a.dock.container and @$b.people.free gt 0">
+              <set_value name="$C.$a" exact="$a"/>
+              <set_value name="$C.$b" exact="$b"/>
+            </do_if>
+          </do_for_each>
+        </do_for_each>
+        <do_if value="not $C.$a">
+          <set_value name="$rs" exact="'SKIP'"/>
+          <set_value name="$rmsg" exact="'没有两艘停在同一处、都有船员且有空位的自己的船'"/>
+        </do_if>
+        <do_else>
+          <set_value name="$titems" exact="[table[$kind = 'crew', $from = '%s'.[$C.$a.idcode], $to = '%s'.[$C.$b.idcode], $count = 1, $role = 'service']]"/>
+          <include_actions ref="Send_Plan"/>
+        </do_else>
+      </do_if>
+      <do_elseif value="$ph == 1">
+        <include_actions ref="Exec_Plan"/>
+        <set_value name="$wait" exact="6s"/>
+      </do_elseif>
+      <do_elseif value="$ph == 2">
+        <set_value name="$want" exact="'（船员调动完成：1 名船员已从 %s 调到 %s）'.[$C.$a.knownname, $C.$b.knownname]"/>
+        <set_value name="$want2" exact="'[Crew transfer complete: 1 crew moved from %s to %s]'.[$C.$a.knownname, $C.$b.knownname]"/>
+        <include_actions ref="Out_Has"/>
+        <set_value name="$C.$h1" exact="$has"/>
+        <include_actions ref="Out_Text"/>
+        <set_value name="$C.$o1" exact="$otext"/>
+        <set_value name="$titems" exact="[table[$kind = 'crew', $from = '%s'.[$C.$b.idcode], $to = '%s'.[$C.$a.idcode], $count = 1, $role = 'service']]"/>
+        <include_actions ref="Send_Plan"/>
+      </do_elseif>
+      <do_elseif value="$ph == 3">
+        <include_actions ref="Exec_Plan"/>
+        <set_value name="$wait" exact="6s"/>
+      </do_elseif>
+      <do_elseif value="$ph == 4">
+        <include_actions ref="Out_Text"/>
+        <set_value name="$rs" exact="if $C.$h1 then 'PASS' else 'FAIL'"/>
+        <set_value name="$rmsg" exact="'去：%s / 回：%s'.[$C.$o1, $otext]"/>
+      </do_elseif>
+    </actions>
+  </library>
+
+  <!-- DEV-BEGIN -->
+  <!-- DEV：/aiprep 把自己的小船整理成测试用的样子：清指令和上级，3 艘去总部停靠，1 艘去船厂/码头；其中一艘装点货 -->
+  <cue name="Dev_Prep" instantiate="true">
+    <conditions><event_cue_signalled cue="md.Chat_Window_API.Text_Entered"/></conditions>
+    <actions>
+      <do_if value="'%s'.[event.param.$text] == '/aiprep'">
+        <do_if value="not Globals.$PrepGovAuto? or (typeof Globals.$PrepGovAuto) == datatype.null">
+          <set_value name="Globals.$PrepGovAuto" exact="if (typeof @md.AI_Comms_Gov.Globals.$Auto) == datatype.null then true else (md.AI_Comms_Gov.Globals.$Auto == true)"/>
+        </do_if>
+        <set_value name="md.AI_Comms_Gov.Globals.$Auto" exact="false"/>
+        <find_ship_by_true_owner name="$ps" faction="faction.player" space="player.galaxy" multiple="true"/>
+        <set_value name="$n" exact="0"/>
+        <do_for_each name="$s" in="$ps">
+          <do_if value="$n lt 12 and $s != player.occupiedship and @$s.pilot.exists and not $s.isclass.ship_xs and ($s.isclass.ship_s or $s.isclass.ship_m) and not @$s.isdeployedconstructionvessel">
+            <set_value name="$n" operation="add"/>
+            <cancel_all_orders object="$s"/>
+            <remove_object_commander object="$s"/>
+            <!-- 都去同一个船厂/码头（总部不一定有小船泊位）：转货、调船员、卖船报价都要停在一起 -->
+            <set_value name="$dest" exact="if @Globals.$PrepYard.exists then Globals.$PrepYard else player.headquarters"/>
+            <do_if value="not @Globals.$PrepYard.exists">
+              <find_station name="$wh" space="player.galaxy" sortbydistanceto="$s" multiple="true">
+                <match_relation_to faction="faction.player" relation="enemy" comparison="not"/>
+              </find_station>
+              <do_for_each name="$w" in="$wh">
+                <do_if value="@$w.iswharf or @$w.isshipyard">
+                  <do_if value="@$w.shiptrader.exists and @$w.canbuildships and $dest == player.headquarters">
+                    <set_value name="$dest" exact="$w"/>
+                    <set_value name="Globals.$PrepYard" exact="$w"/>
+                  </do_if>
+                </do_if>
+              </do_for_each>
+            </do_if>
+            <do_if value="@$dest.exists">
+              <create_order object="$s" id="'DockAndWait'" immediate="true">
+                <param name="destination" value="$dest"/>
+              </create_order>
+            </do_if>
+            <do_if value="$n le 2">
+              <add_cargo object="$s" ware="ware.energycells" exact="20"/>
+            </do_if>
+          </do_if>
+        </do_for_each>
+        <debug_text text="'AI_Comms: /aiprep, prepared %s ships'.[$n]" filter="general"/>
+        <signal_cue_instantly cue="md.Chat_Window_API.Print" param="'[AI通讯] /aiprep：整理了 %s 艘小船，都去同一个船厂停靠（等它们停好再 /aitest full）；总督自动执行先暂停，自检跑完恢复'.[$n]"/>
+      </do_if>
+    </actions>
+  </cue>
+
+  <!--
+    /aimoney：测试用，给玩家加 1 亿信用点（新开的测试存档没钱，很多功能测不了）。
+    2026-11-11 发布前从 ai_comms.xml 删掉过；2026-11-12 用户要求暂时加回来，放在这里。
+    发布包里会去掉 DEV-BEGIN 到 DEV-END 之间的内容（tools/make_release.py）。
+  -->
+  <cue name="Dev_Money" instantiate="true">
+    <conditions>
+      <event_cue_signalled cue="md.Chat_Window_API.Text_Entered"/>
+    </conditions>
+    <actions>
+      <do_if value="'%s'.[event.param.$text] == '/aimoney'">
+        <debug_text text="'AI_Comms: /aimoney, money before %s'.[player.money]" filter="general"/>
+        <reward_player money="100000000Cr"/>
+        <debug_text text="'AI_Comms: /aimoney, money after %s'.[player.money]" filter="general"/>
+        <signal_cue_instantly cue="md.Chat_Window_API.Print"
+          param="'[AI通讯] 测试命令：已加 100,000,000 Cr，当前 %s Cr。'.[(player.money / 1Cr)i]"/>
+      </do_if>
+    </actions>
+  </cue>
+  <!-- DEV-END -->
+
+</cues>
+</mdscript>

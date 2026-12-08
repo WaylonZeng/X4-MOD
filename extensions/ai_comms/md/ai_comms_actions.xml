@@ -1,0 +1,547 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<mdscript name="AI_Comms_Actions" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="md.xsd">
+<!--
+AI 通讯: 会真正改变游戏状态的动作.
+
+故意和 ai_comms.xml 分成两个文件: 这里用到的 add_faction_relation / reward_player
+还没在游戏里验证过, 万一写法有误导致本脚本加载失败, 对话功能(ai_comms.xml)不受影响.
+
+调用方式: 
+  signal_cue_instantly cue="md.AI_Comms_Actions.Execute"
+    param="table[$action = 动作表, $object = 对方飞船/空间站]"
+
+Python 端已经按限额校验过; 这里再夹一次单次上限作为最后防线.
+-->
+<cues>
+
+  <cue name="Execute" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <set_value name="$a" exact="event.param.$action"/>
+      <set_value name="$obj" exact="event.param.$object"/>
+
+      <do_if value="@$obj.exists">
+
+        <!-- 调整关系: $a.$value 是内部关系值增量(Python 已从界面刻度换算好) -->
+        <do_if value="$a.$type == 'change_relation'">
+          <set_value name="$v" exact="$a.$value"/>
+          <do_if value="$v gt 0.2">
+            <set_value name="$v" exact="0.2"/>
+          </do_if>
+          <do_elseif value="$v lt -0.2">
+            <set_value name="$v" exact="-0.2"/>
+          </do_elseif>
+          <set_value name="$before" exact="@$obj.trueowner.relationto.{faction.player}"/>
+          <add_faction_relation faction="$obj.trueowner" otherfaction="faction.player" value="$v" reason="relationchangereason.smalltalkreward"/>
+          <set_value name="$after" exact="@$obj.trueowner.relationto.{faction.player}"/>
+          <!-- 把前后数值写进日志, 方便确认这个动作在游戏里是否真的生效 -->
+          <debug_text text="'AI_Comms: relation %s: %s -> %s (delta %s)'.[@$obj.trueowner.knownname, $before, $after, $v]" filter="general"/>
+          <signal_cue_instantly cue="md.Chat_Window_API.Print"
+            param="{98201,150}.[@$obj.trueowner.knownname, (if $a.$delta_ui gt 0 then '+%s'.[$a.$delta_ui] else '%s'.[$a.$delta_ui])]"/>
+          <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line"
+            param="table[$who = 'system', $text = {98201,151}.[@$obj.trueowner.knownname, (if $a.$delta_ui gt 0 then '+%s'.[$a.$delta_ui] else '%s'.[$a.$delta_ui])]]"/>
+        </do_if>
+
+        <!-- 给玩家钱 -->
+        <do_elseif value="$a.$type == 'give_credits'">
+          <set_value name="$amt" exact="($a.$amount)i"/>
+          <do_if value="$amt gt 20000">
+            <set_value name="$amt" exact="20000"/>
+          </do_if>
+          <do_if value="$amt gt 0">
+            <set_value name="$before" exact="player.money"/>
+            <reward_player money="$amt * 1Cr"/>
+            <debug_text text="'AI_Comms: credits %s -> %s'.[$before, player.money]" filter="general"/>
+            <signal_cue_instantly cue="md.Chat_Window_API.Print"
+              param="{98201,152}.[$amt]"/>
+            <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line"
+              param="table[$who = 'system', $text = {98201,153}.[$amt]]"/>
+          </do_if>
+        </do_elseif>
+
+        <!-- 索要钱款: 在面板上显示“支付 / 拒绝”按钮, 付不付由玩家决定 -->
+        <do_elseif value="$a.$type == 'demand_payment'">
+          <signal_cue_instantly cue="md.Chat_Window_API.Print"
+            param="{98201,154}.[$obj.knownname, $a.$amount, $a.$reason]"/>
+          <signal_cue_instantly cue="md.AI_Comms_UI.Set_Demand"
+            param="table[$amount = $a.$amount, $reason = $a.$reason, $object = $obj]"/>
+        </do_elseif>
+
+        <!-- 外交交易(M23): 和索要钱款一样显示“支付 / 拒绝”, 付了以后 Apply_Deal 生效 -->
+        <do_elseif value="$a.$type == 'offer_deal'">
+          <signal_cue_instantly cue="md.Chat_Window_API.Print"
+            param="{98201,155}.[$obj.knownname, $a.$title, $a.$price]"/>
+          <signal_cue_instantly cue="md.AI_Comms_UI.Set_Demand"
+            param="table[$amount = $a.$price, $reason = $a.$title, $object = $obj, $deal = $a]"/>
+        </do_elseif>
+
+        <!-- 开火: 只让这一艘船敌视玩家(对象级关系加成, 不影响整个势力), 并下达攻击命令 -->
+        <do_elseif value="$a.$type == 'attack_player'">
+          <do_if value="$obj.isclass.ship">
+            <include_actions ref="Init"/>
+            <set_relation_boost object="$obj" faction="faction.player" silent="true" decay="0.00000001" value="-0.7"/>
+            <do_if value="@player.occupiedship.exists">
+              <create_order object="$obj" id="'Attack'" immediate="true" name="$atk">
+                <param name="primarytarget" value="player.occupiedship"/>
+                <param name="pursuetargets" value="true"/>
+              </create_order>
+              <set_value name="Globals.$AttackOrders.{$obj}" exact="$atk"/>
+            </do_if>
+            <debug_text text="'AI_Comms: %s attacks player'.[$obj.knownname]" filter="general"/>
+            <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,156}.[$obj.knownname]"/>
+            <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line"
+              param="table[$who = 'system', $text = {98201,157}.[$obj.knownname]]"/>
+          </do_if>
+        </do_elseif>
+
+        <!-- 停火: 撤销上面的关系加成, 取消我们下的攻击命令 -->
+        <do_elseif value="$a.$type == 'cease_fire'">
+          <do_if value="$obj.isclass.ship">
+            <include_actions ref="Init"/>
+            <reset_relation_boost object="$obj" faction="faction.player"/>
+            <do_if value="Globals.$AttackOrders.{$obj}?">
+              <do_if value="@Globals.$AttackOrders.{$obj}.exists">
+                <cancel_order order="Globals.$AttackOrders.{$obj}"/>
+              </do_if>
+              <remove_value name="Globals.$AttackOrders.{$obj}"/>
+            </do_if>
+            <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,158}.[$obj.knownname]"/>
+            <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line"
+              param="table[$who = 'system', $text = {98201,159}.[$obj.knownname]]"/>
+          </do_if>
+        </do_elseif>
+
+        <!-- 跟随护送: 下达护送命令, 到时间后取消这条命令 -->
+        <!-- 参谋计划(M15): 交给 AI_Comms_Fleet, 面板上确认后执行 -->
+        <do_elseif value="$a.$type == 'plan'">
+          <signal_cue_instantly cue="md.AI_Comms_Fleet.Receive_Plan" param="table[$plan = $a, $from = $obj, $gov = @md.AI_Comms.Globals.$TargetRole == 'governor']"/>
+        </do_elseif>
+
+        <!-- 总督设置(M24, 只有和总督府经理通话时 Python 才会给): 开关, 底线, 巡视间隔 -->
+        <do_elseif value="$a.$type == 'gov_set'">
+          <signal_cue_instantly cue="md.AI_Comms_Gov.Set" param="$a"/>
+        </do_elseif>
+
+        <!-- 查行情(M22): 游戏端查真实报价, 查完把数据作为事件发回给这个部下 -->
+        <do_elseif value="$a.$type == 'market_query'">
+          <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line" param="table[$who = 'system', $text = {98201,160}]"/>
+          <signal_cue_instantly cue="md.AI_Comms_Fleet.Market_Query" param="table[$query = $a, $from = $obj]"/>
+        </do_elseif>
+
+        <!-- 部下命令(M14): 只对玩家自己的船生效.Python 已校验过命令名和参数 -->
+        <do_elseif value="$a.$type == 'order' or $a.$type == 'order_failed'">
+          <include_actions ref="Do_Order"/>
+        </do_elseif>
+
+        <do_elseif value="$a.$type == 'follow_player'">
+          <do_if value="$obj.isclass.ship and @player.occupiedship.exists">
+            <set_value name="$secs" exact="[[($a.$seconds)i, 60].max, 1800].min"/>
+            <signal_cue_instantly cue="Follow_Watch" param="table[$object = $obj, $time = $secs * 1s]"/>
+            <signal_cue_instantly cue="md.Chat_Window_API.Print"
+              param="{98201,161}.[$obj.knownname, $secs / 60]"/>
+            <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line"
+              param="table[$who = 'system', $text = {98201,162}.[$obj.knownname, $secs / 60]]"/>
+          </do_if>
+        </do_elseif>
+
+        <!-- 多 NPC 会议(P1-10a): 只有和总督通话时有效; 开会期间请求会带上参与者 -->
+        <do_elseif value="$a.$type == 'meeting'">
+          <do_if value="not (@$obj.isplayerowned and md.AI_Comms.Globals.$TargetRole? and md.AI_Comms.Globals.$TargetRole == 'governor')">
+            <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line" param="table[$who = 'system', $text = {98201,163}]"/>
+          </do_if>
+          <do_else>
+            <set_value name="md.AI_Comms.Globals.$Meeting" exact="table[$subject = (if @$a.$subject then '%s'.[$a.$subject] else ''), $since = player.age]"/>
+            <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line" param="table[$who = 'system', $text = {98201,164}]"/>
+            <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,165}"/>
+          </do_else>
+        </do_elseif>
+        <do_elseif value="$a.$type == 'meeting_end'">
+          <!-- 散会时置成 null; null 变量 ? 仍为真, 所以要判断值 -->
+          <do_if value="@md.AI_Comms.Globals.$Meeting">
+            <set_value name="md.AI_Comms.Globals.$Meeting" exact="null"/>
+            <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line" param="table[$who = 'system', $text = {98201,166}]"/>
+            <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,167}"/>
+          </do_if>
+        </do_elseif>
+
+        <!-- 委托任务: 在面板上显示“接受 / 拒绝”, 接受后由 AI_Comms_Missions 创建并追踪 -->
+        <do_elseif value="$a.$type == 'offer_mission'">
+          <set_value name="$offer" exact="$a.clone"/>
+          <set_value name="$offer.$giver" exact="$obj"/>
+          <signal_cue_instantly cue="md.Chat_Window_API.Print"
+            param="{98201,168}.[$obj.knownname, $a.$title, $a.$reward]"/>
+          <signal_cue_instantly cue="md.AI_Comms_UI.Set_Offer" param="$offer"/>
+        </do_elseif>
+
+        <!-- 转让货物: 从对方货舱移到玩家当前飞船, 受双方库存/空间限制 -->
+        <do_elseif value="$a.$type == 'give_ware'">
+          <set_value name="$w" exact="@ware.{$a.$ware}"/>
+          <do_if value="$obj.isclass.ship and $w and @player.occupiedship.exists">
+            <set_value name="$n" exact="[($a.$amount)i, $obj.cargo.{$w}.count, player.occupiedship.cargo.{$w}.free].min"/>
+            <do_if value="$n gt 0">
+              <remove_cargo object="$obj" ware="$w" exact="$n"/>
+              <add_cargo object="player.occupiedship" ware="$w" exact="$n"/>
+              <set_value name="$msg" exact="{98201,169}.[$w.name, $n]"/>
+            </do_if>
+            <do_else>
+              <set_value name="$msg" exact="{98201,170}.[$w.name]"/>
+            </do_else>
+            <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,171} + $msg"/>
+            <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line" param="table[$who = 'system', $text = $msg]"/>
+          </do_if>
+        </do_elseif>
+
+      </do_if>
+    </actions>
+  </cue>
+
+  <library name="Init">
+    <actions>
+      <do_if value="not Globals.$AttackOrders?">
+        <set_value name="Globals.$AttackOrders" exact="table[]"/>
+      </do_if>
+    </actions>
+  </library>
+
+  <cue name="Globals">
+    <actions>
+      <include_actions ref="Init"/>
+    </actions>
+  </cue>
+
+  <!-- 护送到时间: 取消我们下的那条护送命令(对方会回到原来的工作) -->
+  <!--
+    执行部下命令.调用前: $a = 动作表, $obj = 部下的船.
+    结果写成一行系统消息(成功: 做了什么; 失败: 为什么没做).
+  -->
+  <library name="Do_Order">
+    <actions>
+      <set_value name="$ok" exact="''"/>
+      <set_value name="$fail" exact="''"/>
+      <set_value name="$o" exact="'%s'.[@$a.$order]"/>
+      <do_if value="$a.$type == 'order_failed'">
+        <set_value name="$fail" exact="'%s'.[@$a.$reason]"/>
+      </do_if>
+      <do_elseif value="not $obj.isplayerowned or not $obj.isclass.ship">
+        <set_value name="$fail" exact="{98201,172}"/>
+      </do_elseif>
+
+      <!-- 跟随/护送玩家座舰 -->
+      <do_elseif value="$o == 'follow'">
+        <do_if value="@player.occupiedship.exists">
+          <create_order object="$obj" id="'Escort'" immediate="true">
+            <param name="target" value="player.occupiedship"/>
+          </create_order>
+          <set_value name="$ok" exact="{98201,173}"/>
+        </do_if>
+        <do_else>
+          <set_value name="$fail" exact="{98201,174}"/>
+        </do_else>
+      </do_elseif>
+
+      <!-- 攻击玩家选中的目标 -->
+      <do_elseif value="$o == 'attack'">
+        <set_value name="$tg" exact="@player.target"/>
+        <do_if value="@$tg.exists and not ($tg.isclass.ship or $tg.isclass.station)">
+          <set_value name="$tg" exact="@$tg.container"/>
+        </do_if>
+        <!-- 选中的是自己的船(右键通话时常这样): 用部下看到的那个目标(Collect_Own 记下的, 可能是最近选中过的) -->
+        <do_if value="(not @$tg.exists or $tg.isplayerowned) and @md.AI_Comms.Globals.$CapTarget.exists">
+          <set_value name="$tg" exact="md.AI_Comms.Globals.$CapTarget"/>
+        </do_if>
+        <do_if value="@$tg.exists and ($tg.isclass.ship or $tg.isclass.station) and not $tg.isplayerowned">
+          <create_order object="$obj" id="'Attack'" immediate="true">
+            <param name="primarytarget" value="$tg"/>
+          </create_order>
+          <set_value name="$ok" exact="{98201,175}.[$tg.knownname]"/>
+        </do_if>
+        <do_else>
+          <set_value name="$fail" exact="{98201,176}"/>
+        </do_else>
+      </do_elseif>
+
+      <!-- 就近停靠: 先找自己的空间站, 没有就找不敌对的 -->
+      <do_elseif value="$o == 'dock'">
+        <set_value name="$st" exact="null"/>
+        <!-- 本星区 10 分钟内有人打过我们的船(撤退时常见): 停到别的星区里最近的自己的站, 别在交火区附近转 -->
+        <set_value name="$hot" exact="false"/>
+        <do_for_each name="$x" in="if @md.AI_Comms.Globals.$Attackers.count gt 0 then md.AI_Comms.Globals.$Attackers else []">
+          <do_if value="@$x.$obj.isoperational and @$x.$obj.sector == @$obj.sector and player.age - $x.$t lt 600s">
+            <set_value name="$hot" exact="true"/>
+          </do_if>
+        </do_for_each>
+        <do_if value="$hot and @$obj.sector.exists">
+          <find_station_by_true_owner name="$sts" faction="faction.player" space="player.galaxy" multiple="true"/>
+          <set_value name="$best" exact="-1"/>
+          <do_for_each name="$x" in="$sts">
+            <set_value name="$gd" exact="@$obj.gatedistance.{$x.sector}"/>
+            <do_if value="@$x.sector.exists and $x.sector != $obj.sector and $gd gt 0 and ($best lt 0 or $gd lt $best)">
+              <set_value name="$best" exact="$gd"/>
+              <set_value name="$st" exact="$x"/>
+            </do_if>
+          </do_for_each>
+        </do_if>
+        <do_if value="not @$st.exists and @$obj.sector.exists">
+          <find_station_by_true_owner name="$sts" faction="faction.player" space="$obj.sector" sortbydistanceto="$obj" sortlimit="1" multiple="true"/>
+          <do_if value="$sts.count == 0">
+            <find_station name="$sts" space="$obj.sector" sortbydistanceto="$obj" sortlimit="1" multiple="true">
+              <match_relation_to faction="faction.player" relation="enemy" comparison="not"/>
+            </find_station>
+          </do_if>
+          <do_if value="$sts.count gt 0">
+            <set_value name="$st" exact="$sts.{1}"/>
+          </do_if>
+        </do_if>
+        <do_if value="@$st.exists">
+          <create_order object="$obj" id="'DockAndWait'" immediate="true">
+            <param name="destination" value="$st"/>
+          </create_order>
+          <set_value name="$ok" exact="{98201,177}.[$st.knownname]"/>
+        </do_if>
+        <do_else>
+          <set_value name="$fail" exact="{98201,178}"/>
+        </do_else>
+      </do_elseif>
+
+      <!-- 原地待命 -->
+      <do_elseif value="$o == 'hold'">
+        <create_order object="$obj" id="'Wait'" immediate="true"/>
+        <set_value name="$ok" exact="{98201,179}"/>
+      </do_elseif>
+
+      <!-- 前往星区(Python 已把名字对成游戏里的正式星区名) -->
+      <do_elseif value="$o == 'goto'">
+        <set_value name="$dest" exact="null"/>
+        <find_sector name="$allsec" space="player.galaxy" multiple="true"/>
+        <do_for_each name="$s" in="$allsec">
+          <do_if value="'%s'.[$s.knownname] == $a.$sector">
+            <set_value name="$dest" exact="$s"/>
+            <break/>
+          </do_if>
+        </do_for_each>
+        <do_if value="@$dest.exists">
+          <create_order object="$obj" id="'MoveWait'" immediate="true">
+            <param name="destination" value="[$dest, position.[0m, 0m, 0m]]"/>
+          </create_order>
+          <set_value name="$ok" exact="{98201,180}.[$dest.knownname]"/>
+        </do_if>
+        <do_else>
+          <set_value name="$fail" exact="{98201,181}.[@$a.$sector]"/>
+        </do_else>
+      </do_elseif>
+
+      <!-- 取消临时命令, 恢复默认工作 -->
+      <do_elseif value="$o == 'resume'">
+        <cancel_all_orders object="$obj"/>
+        <set_value name="$ok" exact="{98201,182}"/>
+      </do_elseif>
+
+      <do_if value="$ok != ''">
+        <!--
+          2026-11-02: 水虎鱼被打来电, 玩家三次让它撤退, 它每次都又回去打——它在总督的清剿行动里, 
+          清剿每 20 秒给“没在打目标”的船重新下攻击命令, 把玩家的命令盖掉了.
+          指挥官亲自下的命令优先: 把这艘船移出所有作战计划, 并记下时间, 15 分钟内总督不调它(Collect_Own 的 $manual).
+        -->
+        <do_if value="@md.AI_Comms_Fleet.Globals.$Campaigns.count gt 0">
+          <do_for_each name="$cpx" in="md.AI_Comms_Fleet.Globals.$Campaigns">
+            <do_if value="@$cpx.$fleet.indexof.{$obj} gt 0">
+              <remove_value name="$cpx.$fleet.{$cpx.$fleet.indexof.{$obj}}"/>
+              <debug_text text="'AI_Comms: %s left campaign %s (manual order)'.[$obj.knownname, @$cpx.$id]" filter="general"/>
+              <!-- 最后一艘被指挥官调走: 计划停止(不然下一轮会误报“全军覆没”) -->
+              <do_if value="$cpx.$fleet.count == 0 and $cpx.$status == 'running'">
+                <set_value name="$cpx.$status" exact="'stopped'"/>
+                <debug_text text="'AI_Comms: campaign %s stopped (no ships left after manual order)'.[@$cpx.$id]" filter="general"/>
+              </do_if>
+            </do_if>
+          </do_for_each>
+        </do_if>
+        <do_if value="not md.AI_Comms_Fleet.Globals.$Manual?">
+          <set_value name="md.AI_Comms_Fleet.Globals.$Manual" exact="table[]"/>
+        </do_if>
+        <set_value name="md.AI_Comms_Fleet.Globals.$Manual.{$obj}" exact="player.age"/>
+        <debug_text text="'AI_Comms: order %s for %s -> %s (current order %s)'.[$o, $obj.knownname, $ok, @$obj.order.id]" filter="general"/>
+        <set_value name="$line" exact="{98201,183}.[$obj.knownname, $ok]"/>
+      </do_if>
+      <do_else>
+        <debug_text text="'AI_Comms: order %s for %s failed: %s'.[$o, $obj.knownname, $fail]" filter="general"/>
+        <set_value name="$line" exact="{98201,184}.[$fail]"/>
+      </do_else>
+      <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,171} + $line"/>
+      <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line" param="table[$who = 'system', $text = $line]"/>
+    </actions>
+  </library>
+
+  <!--
+    跟随护送(M11 / M23 雇佣护航): NPC 军舰大多编在航母/舰队里, 或在执行势力的巡逻任务, 
+    一条 Escort 命令很快会被它们自己的任务盖掉(2026-11-01: 付了钱却不动).
+    所以护送期间先把它从原来的上级那里暂时拿出来, 每 10 秒检查一次, 不在护送玩家座舰就重新下令; 
+    到时间后取消命令, 把它交还给原来的上级.param = table[$object, $time]
+  -->
+  <cue name="Follow_Watch" instantiate="true" namespace="this">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <set_value name="$Obj" exact="event.param.$object"/>
+      <set_value name="$Until" exact="player.age + event.param.$time"/>
+      <set_value name="$OldCmd" exact="@$Obj.commander"/>
+      <set_value name="$OldAsg" exact="@$Obj.assignment"/>
+      <set_value name="$Reissued" exact="0"/>
+      <do_if value="$OldCmd">
+        <remove_object_commander object="$Obj"/>
+      </do_if>
+      <cancel_all_orders object="$Obj"/>
+      <create_order object="$Obj" id="'Escort'" immediate="true">
+        <param name="target" value="player.occupiedship"/>
+      </create_order>
+      <debug_text text="'AI_Comms: follow start %s (commander %s) for %ss, order now %s'.[$Obj.knownname, @$OldCmd.knownname, event.param.$time, @$Obj.order.id]" filter="general"/>
+    </actions>
+    <cues>
+      <cue name="FW_Tick" instantiate="true" checkinterval="10s">
+        <conditions>
+          <check_value value="player.age lt $Until"/>
+        </conditions>
+        <actions>
+          <do_if value="not @$Obj.exists or not $Obj.isoperational">
+            <cancel_cue cue="parent"/>
+          </do_if>
+          <do_elseif value="@player.occupiedship.exists and (@$Obj.order.id != 'Escort' or @$Obj.order.$target != player.occupiedship)">
+            <create_order object="$Obj" id="'Escort'" immediate="true">
+              <param name="target" value="player.occupiedship"/>
+            </create_order>
+            <set_value name="$Reissued" operation="add"/>
+            <do_if value="$Reissued le 3 or $Reissued % 10 == 0">
+              <debug_text text="'AI_Comms: follow re-issued escort for %s (%s times), order now %s'.[$Obj.knownname, $Reissued, @$Obj.order.id]" filter="general"/>
+            </do_if>
+          </do_elseif>
+        </actions>
+      </cue>
+      <cue name="FW_End" checkinterval="5s">
+        <conditions>
+          <check_value value="player.age ge $Until"/>
+        </conditions>
+        <actions>
+          <do_if value="@$Obj.exists and $Obj.isoperational">
+            <cancel_all_orders object="$Obj"/>
+            <do_if value="@$OldCmd.exists and $OldCmd.trueowner == $Obj.trueowner">
+              <create_order object="$Obj" id="'AssignCommander'" immediate="true">
+                <param name="commander" value="$OldCmd"/>
+                <param name="assignment" value="$OldAsg"/>
+              </create_order>
+            </do_if>
+            <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,185}.[$Obj.knownname]"/>
+            <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line" param="table[$who = 'system', $text = {98201,186}.[$Obj.knownname]]"/>
+          </do_if>
+          <debug_text text="'AI_Comms: follow end %s (re-issued %s times)'.[@$Obj.knownname, $Reissued]" filter="general"/>
+          <cancel_cue cue="parent"/>
+        </actions>
+      </cue>
+    </cues>
+  </cue>
+
+  <!--
+    玩家点了面板上的“支付”.param = table[$amount, $reason, $object]
+    钱转给对方势力; 余额不足就提示.付款后通知对方(AI_Comms.Notify_Paid).
+  -->
+  <cue name="Pay" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <set_value name="$obj" exact="event.param.$object"/>
+      <set_value name="$amt" exact="(event.param.$amount)i"/>
+      <do_if value="not @$obj.exists">
+        <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line" param="table[$who = 'system', $text = {98201,187}]"/>
+      </do_if>
+      <do_elseif value="player.money lt $amt * 1Cr">
+        <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line"
+          param="table[$who = 'system', $text = {98201,188}.[$amt]]"/>
+      </do_elseif>
+      <do_else>
+        <transfer_money from="faction.player" to="$obj.trueowner" amount="$amt * 1Cr"/>
+        <debug_text text="'AI_Comms: paid %s to %s'.[$amt, $obj.knownname]" filter="general"/>
+        <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,189}.[$amt]"/>
+        <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line"
+          param="table[$who = 'system', $text = {98201,190}.[$amt]]"/>
+        <signal_cue_instantly cue="md.AI_Comms_UI.Set_Demand" param="null"/>
+        <do_if value="@event.param.$deal">
+          <signal_cue_instantly cue="Apply_Deal" param="table[$deal = event.param.$deal, $object = $obj]"/>
+        </do_if>
+        <signal_cue_instantly cue="md.AI_Comms.Notify_Paid"
+          param="table[$object = $obj, $amount = $amt, $reason = event.param.$reason]"/>
+      </do_else>
+    </actions>
+  </cue>
+
+
+  <!--
+    外交交易生效(M23).param = table[$deal, $object].钱已经在 Pay 里转给对方势力了.
+      relation: add_faction_relation(Python 已换算好内部增量 $value, 这里再封顶 0.05)
+      ceasefire: 关系提到 $target(界面约 -9, 刚好脱离敌对), 并让这艘船停火
+      license: 在对方势力的 licences 里按类型找到许可证, add_licence 给玩家(同游戏里向势力代表购买)
+      hire: 这艘船跟随护送玩家 $seconds 秒(同 follow_player)
+  -->
+  <cue name="Apply_Deal" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <set_value name="$d" exact="event.param.$deal"/>
+      <set_value name="$obj" exact="event.param.$object"/>
+      <set_value name="$fac" exact="@$obj.trueowner"/>
+      <set_value name="$line" exact="''"/>
+      <do_if value="not $fac">
+        <set_value name="$line" exact="{98201,191}"/>
+      </do_if>
+      <do_elseif value="$d.$deal == 'relation'">
+        <set_value name="$v" exact="[[$d.$value, 0.05].min, 0.0].max"/>
+        <set_value name="$before" exact="$fac.relationto.{faction.player}"/>
+        <add_faction_relation faction="$fac" otherfaction="faction.player" value="$v" reason="relationchangereason.smalltalkreward"/>
+        <debug_text text="'AI_Comms: deal relation %s: %s -> %s'.[$fac.knownname, $before, $fac.relationto.{faction.player}]" filter="general"/>
+        <set_value name="$line" exact="{98201,192}.[$fac.knownname, $d.$delta_ui]"/>
+      </do_elseif>
+      <do_elseif value="$d.$deal == 'ceasefire'">
+        <set_value name="$before" exact="$fac.relationto.{faction.player}"/>
+        <do_if value="$before lt $d.$target">
+          <set_faction_relation faction="$fac" otherfaction="faction.player" value="$d.$target" reason="relationchangereason.smalltalkreward"/>
+        </do_if>
+        <do_if value="$obj.isclass.ship">
+          <signal_cue_instantly cue="Execute" param="table[$action = table[$type = 'cease_fire'], $object = $obj]"/>
+        </do_if>
+        <debug_text text="'AI_Comms: deal ceasefire %s: %s -> %s'.[$fac.knownname, $before, $fac.relationto.{faction.player}]" filter="general"/>
+        <set_value name="$line" exact="{98201,193}.[$fac.knownname]"/>
+      </do_elseif>
+      <do_elseif value="$d.$deal == 'license'">
+        <set_value name="$lic" exact="null"/>
+        <do_for_each name="$l" in="if @$fac.licences then $fac.licences else []">
+          <do_if value="'%s'.[$l.type] == $d.$license">
+            <set_value name="$lic" exact="$l"/>
+          </do_if>
+        </do_for_each>
+        <do_if value="$lic">
+          <add_licence faction="faction.player" licence="$lic"/>
+          <debug_text text="'AI_Comms: deal licence %s %s'.[$fac.knownname, $d.$license]" filter="general"/>
+          <set_value name="$line" exact="{98201,194}.[$fac.knownname, $lic.name]"/>
+        </do_if>
+        <do_else>
+          <reward_player money="$d.$price * 1Cr"/>
+          <set_value name="$line" exact="{98201,195}.[$fac.knownname, $d.$price]"/>
+        </do_else>
+      </do_elseif>
+      <do_elseif value="$d.$deal == 'hire'">
+        <do_if value="$obj.isclass.ship">
+          <signal_cue_instantly cue="Execute" param="table[$action = table[$type = 'follow_player', $seconds = $d.$seconds], $object = $obj]"/>
+          <set_value name="$line" exact="{98201,196}.[$obj.knownname, $d.$seconds / 60]"/>
+        </do_if>
+      </do_elseif>
+      <do_if value="$line != ''">
+        <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,171} + $line"/>
+        <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line" param="table[$who = 'system', $text = $line]"/>
+      </do_if>
+    </actions>
+  </cue>
+
+</cues>
+</mdscript>

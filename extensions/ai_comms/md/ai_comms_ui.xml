@@ -1,0 +1,1781 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<mdscript name="AI_Comms_UI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="md.xsd">
+<!--
+X4 AI Comms - 通讯面板(M9, M13 改进)
+
+屏幕右上角的悬浮面板, 开着也能继续飞行(基于 SirNukes Simple Menu API 的独立菜单).
+  ┌ 通讯频道 | 对方名字 ───────────────── [x] ┐
+  │ 势力 | 飞船/空间站 | 星区 | 关系 +5          │
+  │ ─────────────────────────────────────── │
+  │ —— 上次通话 ——(灰, 来自 NPC 记忆)           │
+  │ 对方: ...(淡蓝)                             │
+  │ 你: ...(白)                                 │
+  │ (系统事件: 关系变化/到账/挂断, 金色)          │
+  │ 对方正在输入...                               │
+  │ [▲ 更早]   记录 3-8 / 共 12 条   [▼ 最新]     │
+  │ [ 在此输入, 回车发送 ...................... ] │
+  │ [问候] [谈生意] [打听消息] [挂断]              │
+  │ [通讯录]                                     │
+  └──────────────────────────────────────────┘
+通讯录视图: 最近联系过的 8 个对象, 每行一个 [呼叫] 按钮.
+
+输入焦点: 玩家在面板里回车发出一句话后, 面板重建完会自动把光标放回输入框, 
+可以接着打字; 按 Esc, 点别处或空着回车, 就回到飞行操作, 之后不再抢焦点.
+NPC 回复导致面板重建时, 没打完的字(草稿)会保留.
+
+开关面板: 热键(默认 Ctrl+Shift+C, 可在 扩展选项 -> 热键 里另设), 或聊天窗口输入 /ai.
+关闭面板不等于挂断; 对方再说话时面板会重新弹出.挂断请点“挂断”或输入 /bye.
+
+故意单独成文件: 这里出错时, 聊天窗口那套对话照样能用.
+
+对外接口(其他脚本 signal 这些 cue): 
+  Open          新通话开始: 清空记录并显示面板; param 可为 table[$focus = true](玩家主动呼叫时)
+  Add_Line      param = table[$who = 'npc'|'player'|'system', $text, $speaker]
+  Add_History   param = [table[$who = 'npc'|'player', $text], ...](上次通话的最后几句)
+  Set_Waiting   param = true/false
+  Toggle        开/关面板(热键, /ai)
+  Close         关闭面板
+-->
+<cues>
+
+  <!-- 新脚本/新变量, 状态全部懒初始化(旧存档里 Globals 不会重跑) -->
+  <library name="Init">
+    <actions>
+      <do_if value="not Globals.$Lines?">
+        <set_value name="Globals.$Lines" exact="[]"/>
+      </do_if>
+      <do_if value="not Globals.$Waiting?">
+        <set_value name="Globals.$Waiting" exact="false"/>
+      </do_if>
+      <do_if value="not Globals.$MenuNo?">
+        <set_value name="Globals.$MenuNo" exact="0"/>
+      </do_if>
+      <do_if value="not Globals.$Scroll?">
+        <set_value name="Globals.$Scroll" exact="0"/>
+      </do_if>
+      <do_if value="not Globals.$View?">
+        <set_value name="Globals.$View" exact="'chat'"/>
+      </do_if>
+      <do_if value="not Globals.$PanelUp?">
+        <set_value name="Globals.$PanelUp" exact="false"/>
+      </do_if>
+      <do_if value="not Globals.$Contacts?">
+        <set_value name="Globals.$Contacts" exact="[]"/>
+      </do_if>
+      <do_if value="not Globals.$Typing?">
+        <set_value name="Globals.$Typing" exact="false"/>
+      </do_if>
+      <do_if value="not Globals.$Draft?">
+        <set_value name="Globals.$Draft" exact="''"/>
+      </do_if>
+      <do_if value="not Globals.$LastRender?">
+        <set_value name="Globals.$LastRender" exact="0s"/>
+      </do_if>
+      <do_if value="not Globals.$FocusTries?">
+        <set_value name="Globals.$FocusTries" exact="0"/>
+      </do_if>
+      <!-- 离线模式(2026-11-04): 回复里带的快捷按钮(文字列表), 点了就当玩家说了这句 -->
+      <do_if value="not Globals.$Suggest?">
+        <set_value name="Globals.$Suggest" exact="[]"/>
+      </do_if>
+      <do_if value="not Globals.$Offline?">
+        <set_value name="Globals.$Offline" exact="false"/>
+      </do_if>
+      <!-- 2026-11-13 指挥中枢: 面板是否停在指挥视图; 上次全频道广播的时间(冷却用) -->
+      <do_if value="not Globals.$CmdOpen?">
+        <set_value name="Globals.$CmdOpen" exact="false"/>
+      </do_if>
+      <do_if value="not Globals.$LastBroadcast?">
+        <set_value name="Globals.$LastBroadcast" exact="0s"/>
+      </do_if>
+      <do_if value="not Globals.$CmdAlerts?">
+        <set_value name="Globals.$CmdAlerts" exact="[]"/>
+      </do_if>
+    </actions>
+  </library>
+
+  <cue name="Globals">
+    <actions>
+      <include_actions ref="Init"/>
+    </actions>
+    <cues>
+      <cue name="Reset_On_Load" instantiate="true">
+        <conditions>
+          <event_game_loaded/>
+        </conditions>
+        <actions>
+          <set_value name="Globals.$RenderPending" exact="false"/>
+          <set_value name="Globals.$Typing" exact="false"/>
+          <!-- 读档后面板是关的: 不要让指挥中枢的 10 秒刷新把它自己弹出来 -->
+          <set_value name="Globals.$CmdOpen" exact="false"/>
+        </actions>
+      </cue>
+    </cues>
+  </cue>
+
+  <!-- ================= 热键 ================= -->
+  <cue name="Register_Hotkey" instantiate="true">
+    <conditions>
+      <event_cue_signalled cue="md.Hotkey_API.Reloaded"/>
+    </conditions>
+    <actions>
+      <signal_cue_instantly cue="md.Hotkey_API.Register_Action"
+        param="table[
+          $id          = 'ai_comms_toggle_panel',
+          $onPress     = On_Hotkey,
+          $name        = {98201,667},
+          $description = {98201,668},
+          $category    = {98201,669},
+          $contexts    = ['flying', 'walking', 'SimpleMenu'],
+        ]"/>
+      <signal_cue_instantly cue="md.Hotkey_API.Register_Key"
+        param="table[$key = 'shift ctrl c', $id = 'ai_comms_toggle_panel']"/>
+      <!-- 指挥中枢(2026-11-13): Ctrl+Shift+X 直接打开作战室, 不用先接通谁 -->
+      <signal_cue_instantly cue="md.Hotkey_API.Register_Action"
+        param="table[
+          $id          = 'ai_comms_command',
+          $onPress     = On_Cmd_Hotkey,
+          $name        = {98201,738},
+          $description = {98201,803},
+          $category    = {98201,804},
+          $contexts    = ['flying', 'walking', 'SimpleMenu'],
+        ]"/>
+      <signal_cue_instantly cue="md.Hotkey_API.Register_Key"
+        param="table[$key = 'shift ctrl x', $id = 'ai_comms_command']"/>
+      <debug_text text="'AI_Comms: hotkey registered'" filter="general"/>
+    </actions>
+  </cue>
+
+  <cue name="On_Hotkey" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <signal_cue_instantly cue="Toggle"/>
+    </actions>
+  </cue>
+
+  <!-- 指挥中枢热键(Ctrl+Shift+X) -->
+  <cue name="On_Cmd_Hotkey" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <signal_cue_instantly cue="Open_Command"/>
+    </actions>
+  </cue>
+
+  <!-- 打开指挥中枢: 不接通任何人也能看态势, 下广播命令(/cmd 也走这里) -->
+  <cue name="Open_Command" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="Globals.$View" exact="'command'"/>
+      <set_value name="Globals.$Typing" exact="false"/>
+      <set_value name="Globals.$Draft" exact="''"/>
+      <set_value name="Globals.$CmdOpen" exact="true"/>
+      <include_actions ref="Request_Render"/>
+      <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,811}"/>
+      <show_notification text="{98201,795}"/>
+    </actions>
+  </cue>
+
+  <!--
+    指挥中枢的战斗警报(2026-11-13): 不管总督开没开, 自己的船/站挨打都记下来.
+    同一星区 + 同一势力 30 分钟内合并成一条; 表格存进存档.
+  -->
+  <cue name="Cmd_Alert" instantiate="true">
+    <conditions>
+      <event_player_owned_attacked/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="$vic" exact="event.object"/>
+      <set_value name="$att" exact="event.param"/>
+      <do_if value="@$att.exists and not ($att.isclass.ship or $att.isclass.station)">
+        <set_value name="$att" exact="@$att.container"/>
+      </do_if>
+      <do_if value="@$vic.exists and $vic.isplayerowned and @$vic.sector.exists
+                    and @$att.exists and not $att.isplayerowned">
+        <set_value name="$sec" exact="$vic.sector"/>
+        <set_value name="$tr" exact="null"/>
+        <do_for_each name="$x" in="Globals.$CmdAlerts">
+          <do_if value="player.age - $x.$last le 1800s and $x.$sector == $sec and $x.$fac == $att.trueowner">
+            <set_value name="$tr" exact="$x"/>
+          </do_if>
+        </do_for_each>
+        <do_if value="$tr">
+          <set_value name="$tr.$n" operation="add"/>
+          <set_value name="$tr.$last" exact="player.age"/>
+        </do_if>
+        <do_else>
+          <do_if value="Globals.$CmdAlerts.count ge 8">
+            <remove_value name="Globals.$CmdAlerts.{1}"/>
+          </do_if>
+          <append_to_list name="Globals.$CmdAlerts" exact="table[
+            $sector = $sec, $fac = $att.trueowner, $fname = '%s'.[@$att.trueowner.knownname],
+            $n = 1, $last = player.age]"/>
+        </do_else>
+      </do_if>
+    </actions>
+  </cue>
+
+  <!-- 开关面板: 先问 Lua 面板现在是否开着(On_Panel_State 接着处理) -->
+  <cue name="Toggle" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <raise_lua_event name="'AIComms.PanelState'"/>
+    </actions>
+  </cue>
+
+  <cue name="On_Panel_State" instantiate="true">
+    <conditions>
+      <event_ui_triggered screen="'AI_Comms'" control="'panel_state'"/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <do_if value="event.param3 == 1">
+        <set_value name="Globals.$Typing" exact="false"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Close_Menu"/>
+      </do_if>
+      <do_else>
+        <do_if value="@md.AI_Comms.Globals.$Target.exists">
+          <set_value name="Globals.$View" exact="'chat'"/>
+          <set_value name="Globals.$Typing" exact="true"/>
+        </do_if>
+        <do_else>
+          <set_value name="Globals.$View" exact="'contacts'"/>
+        </do_else>
+        <include_actions ref="Request_Render"/>
+      </do_else>
+    </actions>
+  </cue>
+
+  <!-- ================= 对外接口 ================= -->
+  <cue name="Open" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="Globals.$Lines" exact="[]"/>
+      <set_value name="Globals.$Waiting" exact="false"/>
+      <set_value name="Globals.$Fame" exact="''"/>
+      <set_value name="Globals.$Demand" exact="null"/>
+      <set_value name="Globals.$Offer" exact="null"/>
+      <set_value name="Globals.$Plan" exact="null"/>
+      <set_value name="Globals.$Suggest" exact="[]"/>
+      <set_value name="Globals.$Scroll" exact="0"/>
+      <set_value name="Globals.$View" exact="'chat'"/>
+      <set_value name="Globals.$Draft" exact="''"/>
+      <set_value name="Globals.$Typing" exact="@event.param.$focus == true"/>
+      <include_actions ref="Remember_Contact"/>
+      <include_actions ref="Request_Render"/>
+    </actions>
+  </cue>
+
+  <!-- 把当前通话对象放到通讯录最前面(最多 8 个, 去掉已不存在的) -->
+  <library name="Remember_Contact">
+    <actions>
+      <set_value name="$t" exact="md.AI_Comms.Globals.$Target"/>
+      <set_value name="$new" exact="[]"/>
+      <do_if value="@$t.exists">
+        <append_to_list name="$new" exact="$t"/>
+      </do_if>
+      <do_for_each name="$c" in="Globals.$Contacts">
+        <do_if value="@$c.exists and $c != $t and $new.count lt 8">
+          <append_to_list name="$new" exact="$c"/>
+        </do_if>
+      </do_for_each>
+      <set_value name="Globals.$Contacts" exact="$new"/>
+    </actions>
+  </library>
+
+  <cue name="Add_Line" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <append_to_list name="Globals.$Lines" exact="event.param"/>
+      <!-- 本次通话保留最近 40 条(可以用 ▲ 翻看) -->
+      <do_while value="Globals.$Lines.count gt 40">
+        <remove_value name="Globals.$Lines.{1}"/>
+      </do_while>
+      <!-- 正在翻看旧记录时, 新消息不把视图拽走 -->
+      <do_if value="Globals.$Scroll gt 0">
+        <set_value name="Globals.$Scroll" operation="add"/>
+        <include_actions ref="Clamp_Scroll"/>
+      </do_if>
+      <do_if value="event.param.$who == 'npc'">
+        <set_value name="Globals.$Waiting" exact="false"/>
+      </do_if>
+      <do_if value="event.param.$who != 'system'">
+        <set_value name="Globals.$View" exact="'chat'"/>
+      </do_if>
+      <!-- 面板关着就别为了一句台词把它弹开. 要拍板的由 Set_Plan / Set_Demand / Set_Offer 自己打开. -->
+      <do_if value="@Globals.$PanelUp">
+        <include_actions ref="Request_Render"/>
+      </do_if>
+      <do_elseif value="event.param.$who == 'npc'">
+        <show_notification text="'%s'.[@event.param.$text]"/>
+      </do_elseif>
+    </actions>
+  </cue>
+
+  <!-- 上次通话的最后几句: 只在本次通话还没有任何对话时, 插到最前面 -->
+  <cue name="Add_History" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="$talked" exact="false"/>
+      <do_for_each name="$ln" in="Globals.$Lines">
+        <do_if value="$ln.$who != 'system'">
+          <set_value name="$talked" exact="true"/>
+        </do_if>
+      </do_for_each>
+      <do_if value="not $talked and (typeof event.param) == datatype.list and event.param.count gt 0">
+        <set_value name="$new" exact="[table[$who = 'old', $text = {98201,670}]]"/>
+        <do_for_each name="$h" in="event.param">
+          <do_if value="@$h.$text">
+            <append_to_list name="$new"
+              exact="table[$who = 'old', $text = '%s: %s'.[(if @$h.$who == 'player' then {98201,671} else {98201,672}), $h.$text]]"/>
+          </do_if>
+        </do_for_each>
+        <append_to_list name="$new" exact="table[$who = 'old', $text = {98201,673}]"/>
+        <do_for_each name="$ln" in="Globals.$Lines">
+          <append_to_list name="$new" exact="$ln"/>
+        </do_for_each>
+        <set_value name="Globals.$Lines" exact="$new"/>
+        <do_if value="@Globals.$PanelUp">
+          <include_actions ref="Request_Render"/>
+        </do_if>
+      </do_if>
+    </actions>
+  </cue>
+
+  <cue name="Set_Waiting" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="Globals.$Waiting" exact="event.param == true"/>
+      <do_if value="@Globals.$PanelUp">
+        <include_actions ref="Request_Render"/>
+      </do_if>
+    </actions>
+  </cue>
+
+  <!-- 对方索要钱款: param = table[$amount, $reason, $object], null 表示清除 -->
+  <cue name="Set_Demand" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="Globals.$Demand" exact="event.param"/>
+      <!-- 有一笔要付的钱才打开; 清掉索款时面板关着就别弹 -->
+      <do_if value="@Globals.$PanelUp or event.param != null">
+        <include_actions ref="Request_Render"/>
+      </do_if>
+    </actions>
+  </cue>
+
+  <!-- 对方委托任务: param = 任务表(含 $giver), null 表示清除 -->
+  <!-- 部下的计划(M15): param = table[$items, $lines, $cost, $from], null 表示清除 -->
+  <cue name="Set_Plan" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="Globals.$Plan" exact="event.param"/>
+      <set_value name="Globals.$Scroll" exact="0"/>
+      <!-- 有计划要执行才打开; 清掉计划时面板关着就别弹 -->
+      <do_if value="@Globals.$PanelUp or event.param != null">
+        <include_actions ref="Request_Render"/>
+      </do_if>
+    </actions>
+  </cue>
+
+  <cue name="Set_Offer" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="Globals.$Offer" exact="event.param"/>
+      <!-- 有委托或交易要你点才打开 -->
+      <do_if value="@Globals.$PanelUp or event.param != null">
+        <include_actions ref="Request_Render"/>
+      </do_if>
+    </actions>
+  </cue>
+
+  <!-- 玩家在对方势力中的名声(Python 端算好的称号) -->
+  <cue name="Set_Fame" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="Globals.$Fame" exact="'%s'.[event.param]"/>
+      <do_if value="@Globals.$PanelUp">
+        <include_actions ref="Request_Render"/>
+      </do_if>
+    </actions>
+  </cue>
+
+  <!-- 离线模式的快捷按钮: param = table[$list = [文字...], $offline = true/false] -->
+  <cue name="Set_Suggest" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="Globals.$Suggest" exact="[]"/>
+      <do_if value="event.param.$list? and (typeof event.param.$list) == datatype.list">
+        <do_for_each name="$sg" in="event.param.$list">
+          <do_if value="Globals.$Suggest.count lt 4">
+            <append_to_list name="Globals.$Suggest" exact="'%s'.[$sg]"/>
+          </do_if>
+        </do_for_each>
+      </do_if>
+      <set_value name="Globals.$Offline" exact="event.param.$offline? and event.param.$offline"/>
+      <do_if value="@Globals.$PanelUp">
+        <include_actions ref="Request_Render"/>
+      </do_if>
+    </actions>
+  </cue>
+
+  <cue name="Close" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <set_value name="Globals.$Typing" exact="false"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Close_Menu"/>
+    </actions>
+  </cue>
+
+  <library name="Clamp_Scroll">
+    <actions>
+      <set_value name="$maxscroll" exact="if Globals.$Lines.count gt 6 then Globals.$Lines.count - 6 else 0"/>
+      <do_if value="Globals.$Scroll gt $maxscroll">
+        <set_value name="Globals.$Scroll" exact="$maxscroll"/>
+      </do_if>
+      <do_if value="Globals.$Scroll lt 0">
+        <set_value name="Globals.$Scroll" exact="0"/>
+      </do_if>
+    </actions>
+  </library>
+
+  <!--
+    防抖: 短时间内的多次变化合并成一次重建.
+    Simple Menu API 用两个槽位轮换记录“当前菜单”, 如果在新菜单的 onOpen
+    回来之前又建一个, 槽位会错乱, 面板上的回调(回车, 按钮)就找不到了.
+  -->
+  <library name="Request_Render">
+    <actions>
+      <set_value name="Globals.$Dirty" exact="true"/>
+      <do_if value="not @Globals.$RenderPending">
+        <set_value name="Globals.$RenderPending" exact="true"/>
+        <signal_cue_instantly cue="Render_Later"/>
+      </do_if>
+    </actions>
+  </library>
+
+  <cue name="Render_Later" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <delay exact="0.4s"/>
+    <actions>
+      <set_value name="Globals.$RenderPending" exact="false"/>
+      <do_if value="@Globals.$Dirty">
+        <set_value name="Globals.$Dirty" exact="false"/>
+        <include_actions ref="Init"/>
+        <include_actions ref="Render"/>
+        <!-- 玩家正在打字: 等面板显示出来, 把光标放回输入框 -->
+        <do_if value="Globals.$Typing and Globals.$View == 'chat' and @md.AI_Comms.Globals.$Target.exists">
+          <set_value name="Globals.$FocusTries" exact="0"/>
+          <signal_cue_instantly cue="Focus_Later"/>
+        </do_if>
+      </do_if>
+    </actions>
+  </cue>
+
+  <!-- ================= 输入焦点 ================= -->
+  <cue name="Focus_Later" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <delay exact="0.3s"/>
+    <actions>
+      <!-- 等待期间又要重建的话, 交给下一次重建去做 -->
+      <do_if value="not @Globals.$RenderPending">
+        <raise_lua_event name="'AIComms.FocusInput'"/>
+      </do_if>
+    </actions>
+  </cue>
+
+  <cue name="On_Focus_Result" instantiate="true">
+    <conditions>
+      <event_ui_triggered screen="'AI_Comms'" control="'focus_result'"/>
+    </conditions>
+    <actions>
+      <do_if value="event.param3 == 0 and Globals.$FocusTries lt 3">
+        <set_value name="Globals.$FocusTries" operation="add"/>
+        <signal_cue_instantly cue="Focus_Later"/>
+      </do_if>
+      <do_elseif value="event.param3 == -1">
+        <debug_text text="'AI_Comms: could not activate edit box'" filter="general"/>
+      </do_elseif>
+    </actions>
+  </cue>
+
+  <!-- ================= 绘制 ================= -->
+  <!-- 每次有变化就整张重建(Simple Menu API 推荐的独立菜单刷新方式) -->
+  <library name="Render">
+    <actions>
+      <set_value name="Globals.$LastRender" exact="player.age"/>
+      <set_value name="Globals.$PanelUp" exact="true"/>
+      <!-- 指挥中枢每次重画都重新读一遍真实态势(只在指挥视图才扫, 平时零开销) -->
+      <do_if value="Globals.$View == 'command'">
+        <include_actions ref="Scan_Command"/>
+      </do_if>
+      <set_value name="$t" exact="md.AI_Comms.Globals.$Target"/>
+      <set_value name="$live" exact="@$t.exists == true"/>
+      <set_value name="$name" exact="'-'"/>
+      <set_value name="$info" exact="{98201,674}"/>
+      <set_value name="$relcolor" exact="table[$r = 200, $g = 200, $b = 200, $a = 100]"/>
+      <set_value name="$reltext" exact="''"/>
+      <do_if value="$live">
+        <set_value name="$name" exact="'%s'.[$t.knownname]"/>
+        <set_value name="$where" exact="if $t.isclass.station then {98201,675} else {98201,676}"/>
+        <set_value name="$info" exact="'%s | %s | %s'.[@$t.trueowner.knownname, $where, @$t.sector.knownname]"/>
+        <do_if value="@Globals.$Fame != '' and Globals.$Fame != null">
+          <set_value name="$info" exact="$info + {98201,677} + Globals.$Fame"/>
+        </do_if>
+        <set_value name="$obj" exact="$t"/>
+        <include_actions ref="Relation_Text"/>
+      </do_if>
+      <do_elseif value="Globals.$Lines.count gt 0">
+        <set_value name="$info" exact="{98201,678}"/>
+      </do_elseif>
+
+      <set_value name="$title" exact="{98201,679} + $name"/>
+      <do_if value="Globals.$View == 'command'">
+        <set_value name="$title" exact="{98201,738} + ' | ' + player.name"/>
+      </do_if>
+      <do_elseif value="Globals.$View == 'contacts'">
+        <set_value name="$title" exact="{98201,680}"/>
+      </do_elseif>
+
+      <set_value name="Globals.$MenuNo" operation="add"/>
+      <signal_cue_instantly
+        cue="md.Simple_Menu_API.Create_Menu"
+        param="table[
+          $id       = 'ai_comms_panel_' + Globals.$MenuNo,
+          $columns  = 4,
+          $title    = $title,
+          $width    = (if Globals.$View == 'command' then 660 else 540),
+          $offsetX  = -30,
+          $offsetY  = (if Globals.$View == 'command' then 60 else 120),
+          $onCloseElement = On_Panel_Closed,
+          $frame = table[
+            $standardButtons           = table[$close = true, $back = false, $minimize = false],
+            $showBrackets              = false,
+            $closeOnUnhandledClick     = false,
+            $playerControls            = true,
+            $startAnimation            = false,
+            $enableDefaultInteractions = false,
+          ],
+          $table = table[
+            $borderEnabled    = false,
+            $reserveScrollBar = false,
+            $wraparound       = false,
+            $highlightMode    = 'off',
+            $backgroundID     = 'solid',
+            $backgroundColor  = table[$r = 18, $g = 52, $b = 82, $a = 72],
+          ],
+        ]"/>
+
+      <do_if value="Globals.$View == 'command'">
+        <include_actions ref="Render_Command"/>
+      </do_if>
+      <do_elseif value="Globals.$View == 'contacts'">
+        <include_actions ref="Render_Contacts"/>
+      </do_elseif>
+      <do_else>
+        <include_actions ref="Render_Chat"/>
+      </do_else>
+    </actions>
+  </library>
+
+  <!--
+    指挥中枢数据扫描(2026-11-13 M25): 只读, 不改任何游戏状态.
+    输出 Globals.$CmdScan, 面板和战情简报共用: 
+      $time/$sector/$money/$link/$gov/$ships/$wars/$damaged/$idle
+      $fleetn/$campn/$alerts(文字)/$camps(文字)
+      $fleets = [table[$text, $call(可呼叫序号)]]
+      $fleetcall = [可呼叫的对象](按钮只传序号, 游戏对象不经过 Lua)
+      $stations/$stissues = [table[$name, $text]]
+      $govrows(文字, 最多 2 条)/$govlast
+  -->
+  <library name="Scan_Command">
+    <actions>
+      <set_value name="$cd" exact="table[]"/>
+      <set_value name="$cd.$time" exact="player.age.formatted.default"/>
+      <set_value name="$cd.$sector" exact="if @player.sector.exists then '%s'.[player.sector.knownname] else '-'"/>
+      <set_value name="$cd.$money" exact="(player.money / 1Cr)i"/>
+
+      <set_value name="$cmode" exact="if player.entity.$ai_comms_mode? then player.entity.$ai_comms_mode else 'auto'"/>
+      <set_value name="$cd.$link" exact="if Globals.$Offline or $cmode == 'offline' then {98201,742} else (if $cmode == 'online' then {98201,741} else {98201,743})"/>
+
+      <set_value name="$gon" exact="@md.AI_Comms_Gov.Globals.$On == true"/>
+      <set_value name="$gauto" exact="not md.AI_Comms_Gov.Globals.$Auto? or (typeof md.AI_Comms_Gov.Globals.$Auto) == datatype.null or md.AI_Comms_Gov.Globals.$Auto == true"/>
+      <set_value name="$gname" exact="if md.AI_Comms_Gov.Globals.$Name? then md.AI_Comms_Gov.Globals.$Name else {98201,619}"/>
+      <set_value name="$cd.$gov" exact="if not $gon then {98201,744} else ($gname + (if $gauto then {98201,746} else {98201,747}))"/>
+
+      <!-- 船: 总数 / 战舰 / 受损 / 闲置 -->
+      <find_ship_by_true_owner name="$cdships" faction="faction.player" space="player.galaxy" multiple="true"/>
+      <set_value name="$cd.$ships" exact="0"/>
+      <set_value name="$cd.$wars" exact="0"/>
+      <set_value name="$cd.$damaged" exact="0"/>
+      <set_value name="$cd.$idle" exact="0"/>
+      <do_for_each name="$s" in="$cdships">
+        <do_if value="not $s.isclass.ship_xs">
+          <set_value name="$cd.$ships" operation="add"/>
+          <do_if value="@$s.primarypurpose == purpose.fight">
+            <set_value name="$cd.$wars" operation="add"/>
+          </do_if>
+          <do_if value="@$s.hullpercentage lt 50">
+            <set_value name="$cd.$damaged" operation="add"/>
+          </do_if>
+          <do_if value="not @$s.order.exists and not @$s.commander.exists">
+            <set_value name="$cd.$idle" operation="add"/>
+          </do_if>
+        </do_if>
+      </do_for_each>
+
+      <!-- 战备警报: 总督记下的袭击, 30 分钟内, 最多 3 条 -->
+      <set_value name="$cd.$alerts" exact="[]"/>
+      <set_value name="$cd.$alertsecs" exact="[]"/>
+      <set_value name="$threats" exact="if Globals.$CmdAlerts? then Globals.$CmdAlerts else []"/>
+      <do_for_each name="$tr" in="$threats">
+        <do_if value="player.age - $tr.$last le 1800s and $cd.$alerts.count lt 3">
+          <append_to_list name="$cd.$alertsecs" exact="(if @$tr.$sector.exists then '%s'.[$tr.$sector.knownname] else {98201,785})"/>
+          <append_to_list name="$cd.$alerts" exact="{98201,750}.[
+            (if @$tr.$sector.exists then '%s'.[$tr.$sector.knownname] else {98201,785}),
+            $tr.$fname,
+            $tr.$n,
+            ((player.age - $tr.$last) / 60s)i]"/>
+        </do_if>
+      </do_for_each>
+
+      <!-- 作战计划(只列进行中的, 最多 3 条) -->
+      <set_value name="$cd.$camps" exact="[]"/>
+      <set_value name="$camps" exact="if md.AI_Comms_Fleet.Globals.$Campaigns? then md.AI_Comms_Fleet.Globals.$Campaigns else []"/>
+      <set_value name="$cd.$campn" exact="0"/>
+      <do_for_each name="$cp" in="$camps">
+        <do_if value="$cp.$status == 'running'">
+          <set_value name="$cd.$campn" operation="add"/>
+          <do_if value="$cd.$camps.count lt 3">
+            <append_to_list name="$cd.$camps" exact="{98201,753}.[
+              $cp.$id, $cp.$title, [$cp.$stage, $cp.$sectors.count].min, $cp.$sectors.count,
+              (if $cp.$left lt 0 then '?' else $cp.$left), $cp.$lost]"/>
+          </do_if>
+        </do_if>
+      </do_for_each>
+
+      <!-- 舰队(进行中的, 最多 3 支; 每支可以点“呼叫”找领队) -->
+      <set_value name="$cd.$fleets" exact="[]"/>
+      <set_value name="$cd.$fleetcall" exact="[]"/>
+      <set_value name="$fleets" exact="if md.AI_Comms_Fleet.Globals.$Fleets? then md.AI_Comms_Fleet.Globals.$Fleets else []"/>
+      <set_value name="$cd.$fleetn" exact="0"/>
+      <do_for_each name="$fl" in="$fleets">
+        <do_if value="$fl.$status == 'running'">
+          <set_value name="$cd.$fleetn" operation="add"/>
+          <do_if value="$cd.$fleets.count lt 3">
+            <set_value name="$lead" exact="@$fl.$leader"/>
+            <set_value name="$roletext" exact="if $fl.$role == 'attack' then {98201,495} else (if $fl.$role == 'intercept' then {98201,496} else {98201,497})"/>
+            <set_value name="$call" exact="if @$lead.exists and $lead != player.occupiedship then $lead else (if $fl.$members.count gt 0 then @$fl.$members.{1}.$ship else null)"/>
+            <set_value name="$cidx" exact="0"/>
+            <do_if value="@$call.exists">
+              <append_to_list name="$cd.$fleetcall" exact="$call"/>
+              <set_value name="$cidx" exact="$cd.$fleetcall.count"/>
+            </do_if>
+            <append_to_list name="$cd.$fleets" exact="table[
+              $text = {98201,756}.[$fl.$id, $fl.$name, $roletext,
+                (if @$lead.exists then ((if $lead == player.occupiedship then {98201,501} else '') + $lead.knownname) else '-'),
+                $fl.$members.count],
+              $call = $cidx]"/>
+          </do_if>
+        </do_if>
+      </do_for_each>
+
+      <!-- 预备队: 和全频道广播用同一套筛选.没有当前任务的才算待命, 巡逻/护卫不会被按钮清掉 -->
+      <set_value name="$cd.$reserve" exact="0"/>
+      <do_for_each name="$rs" in="$cdships">
+        <set_value name="$ruse" exact="false"/>
+        <do_if value="@$rs.exists and $rs.isplayerowned and $rs != player.occupiedship
+                      and not $rs.isclass.ship_xs and @$rs.primarypurpose == purpose.fight
+                      and not @$rs.commander.exists and not @$rs.order.exists">
+          <set_value name="$ruse" exact="true"/>
+          <do_for_each name="$rcp" in="$camps">
+            <do_if value="$rcp.$fleet.indexof.{$rs} != 0">
+              <set_value name="$ruse" exact="false"/>
+            </do_if>
+          </do_for_each>
+          <do_for_each name="$rfl" in="$fleets">
+            <do_for_each name="$rm" in="$rfl.$members">
+              <do_if value="$rm.$ship == $rs">
+                <set_value name="$ruse" exact="false"/>
+              </do_if>
+            </do_for_each>
+          </do_for_each>
+          <do_if value="md.AI_Comms_Fleet.Globals.$Manual? and md.AI_Comms_Fleet.Globals.$Manual.{$rs}?
+                        and player.age - md.AI_Comms_Fleet.Globals.$Manual.{$rs} lt 900s">
+            <set_value name="$ruse" exact="false"/>
+          </do_if>
+          <do_if value="$ruse">
+            <set_value name="$cd.$reserve" operation="add"/>
+          </do_if>
+        </do_if>
+      </do_for_each>
+
+      <!-- 空间站: 问题座数全算; 面板最多列 3 条 -->
+      <find_station_by_true_owner name="$cdsts" faction="faction.player" space="player.galaxy" checkoperational="false" multiple="true"/>
+      <set_value name="$cd.$stations" exact="$cdsts.count"/>
+      <set_value name="$cd.$stissues" exact="[]"/>
+      <set_value name="$cd.$issuecount" exact="0"/>
+      <do_for_each name="$st" in="$cdsts">
+        <set_value name="$bits" exact="[]"/>
+          <set_value name="$mgr" exact="@$st.assignedcontrolentity.{controlpost.manager}"/>
+          <set_value name="$building" exact="@$st.modules.construction.count gt 0"/>
+          <do_if value="not @$mgr.exists and not $building">
+            <append_to_list name="$bits" exact="{98201,806}"/>
+          </do_if>
+          <do_elseif value="@$mgr.exists">
+            <set_value name="$have" exact="(@$st.money / 1Cr)i"/>
+            <set_value name="$need" exact="(@$st.productionmoney / 1Cr)i"/>
+            <do_if value="$need gt 0 and $have * 3 lt $need">
+              <append_to_list name="$bits" exact="{98201,807}"/>
+            </do_if>
+            <set_value name="$short" exact="[]"/>
+            <do_for_each name="$w" in="if @$st.resources.pure.count gt 0 then $st.resources.pure.list else []">
+              <set_value name="$tgt" exact="@$st.cargo.{$w}.target"/>
+              <do_if value="$tgt gt 0 and @$st.cargo.{$w}.count * 5 lt $tgt and $short.count lt 3">
+                <append_to_list name="$short" exact="'%s'.[$w.name]"/>
+              </do_if>
+            </do_for_each>
+            <do_if value="$short.count gt 0">
+              <set_value name="$snames" exact="''"/>
+              <do_for_each name="$wn" in="$short">
+                <set_value name="$snames" exact="$snames + (if $snames != '' then ', ' else '') + $wn"/>
+              </do_for_each>
+              <append_to_list name="$bits" exact="{98201,808}.[$snames]"/>
+            </do_if>
+          </do_elseif>
+          <do_if value="@$st.hullpercentage gt 0 and $st.hullpercentage lt 70">
+            <append_to_list name="$bits" exact="{98201,809}.[($st.hullpercentage)i]"/>
+          </do_if>
+          <do_if value="$bits.count gt 0">
+            <set_value name="$cd.$issuecount" operation="add"/>
+            <do_if value="$cd.$stissues.count lt 3">
+              <set_value name="$itext" exact="''"/>
+              <do_for_each name="$b" in="$bits">
+                <set_value name="$itext" exact="$itext + (if $itext != '' then ', ' else '') + $b"/>
+              </do_for_each>
+              <append_to_list name="$cd.$stissues" exact="table[$name = '%s'.[$st.knownname], $text = $itext]"/>
+            </do_if>
+          </do_if>
+      </do_for_each>
+
+      <!-- 总督: 最近 2 条执行记录 + 上次巡视 -->
+      <set_value name="$cd.$govrows" exact="[]"/>
+      <do_if value="$gon">
+        <set_value name="$gres" exact="if md.AI_Comms_Gov.Globals.$Results? then md.AI_Comms_Gov.Globals.$Results else []"/>
+        <do_for_each name="$r" in="$gres">
+          <append_to_list name="$cd.$govrows" exact="'%s'.[$r]"/>
+          <do_if value="$cd.$govrows.count gt 2">
+            <remove_value name="$cd.$govrows.{1}"/>
+          </do_if>
+        </do_for_each>
+      </do_if>
+      <set_value name="$gmins" exact="if md.AI_Comms_Gov.Globals.$SentAt? and md.AI_Comms_Gov.Globals.$SentAt gt 0s then ((player.age - md.AI_Comms_Gov.Globals.$SentAt) / 60s)i else -1"/>
+      <set_value name="$cd.$govlast" exact="if $gmins lt 0 then '' else (if $gmins lt 120 then {98201,797}.[$gmins] else {98201,798}.[($gmins / 60)i])"/>
+
+      <set_value name="Globals.$CmdScan" exact="$cd"/>
+    </actions>
+  </library>
+
+  <!-- 指挥中枢视图: 态势 / 警报 / 作战 / 舰队 / 空间站 / 总督 + 全频道广播 -->
+  <library name="Render_Command">
+    <actions>
+      <set_value name="$cd" exact="Globals.$CmdScan"/>
+      <set_value name="$body" exact="table[$r = 225, $g = 235, $b = 245, $a = 100]"/>
+      <set_value name="$dim" exact="table[$r = 150, $g = 170, $b = 190, $a = 100]"/>
+      <set_value name="$head" exact="table[$r = 255, $g = 215, $b = 120, $a = 100]"/>
+      <set_value name="$warn" exact="table[$r = 255, $g = 150, $b = 140, $a = 100]"/>
+
+      <!-- 顶栏 -->
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $colSpan = 4, $fontsize = 10, $text = {98201,739}.[$cd.$time, $cd.$sector, $cd.$money], $color = $body]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $colSpan = 2, $fontsize = 9, $text = {98201,740}.[$cd.$link, $cd.$gov], $color = $dim]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 3, $colSpan = 2, $halign = 'right', $fontsize = 9,
+                     $text = {98201,800}.[$cd.$ships, $cd.$wars, $cd.$fleetn, $cd.$campn], $color = $dim]"/>
+      <include_actions ref="Render_Separator"/>
+
+      <!-- 指挥动作 -->
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 1, $text = table[$text = {98201,763}, $halign = 'center'],
+                     $echo = 'sitrep', $onClick = On_Cmd_Action]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 2, $text = table[$text = {98201,764}, $halign = 'center'],
+                     $active = $cd.$reserve gt 0, $echo = 'rally', $onClick = On_Cmd_Action]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 3, $text = table[$text = {98201,765}, $halign = 'center'],
+                     $active = $cd.$reserve gt 0, $echo = 'defend', $onClick = On_Cmd_Action]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 4, $text = table[$text = {98201,766}, $halign = 'center'],
+                     $active = $cd.$reserve gt 0, $echo = 'hold', $onClick = On_Cmd_Action]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 1, $text = table[$text = {98201,767}, $halign = 'center'],
+                     $echo = 'gov', $onClick = On_Cmd_Action]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 2, $text = table[$text = {98201,768}, $halign = 'center'],
+                     $echo = 'contacts', $onClick = On_Cmd_Action]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 3, $text = table[$text = {98201,771}, $halign = 'center'],
+                     $active = $live, $echo = 'chat', $onClick = On_Cmd_Action]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 4, $text = table[$text = {98201,769}, $halign = 'center'],
+                     $echo = 'close', $onClick = On_Cmd_Action]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $colSpan = 4, $halign = 'right', $fontsize = 8,
+                     $text = {98201,799}.[$cd.$reserve], $color = $dim]"/>
+
+      <include_actions ref="Render_Separator"/>
+
+      <!-- 战备警报 -->
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $colSpan = 4, $fontsize = 9, $text = {98201,748}, $color = $head]"/>
+      <do_if value="$cd.$alerts.count == 0">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 1, $colSpan = 4, $fontsize = 9, $text = {98201,749}, $color = $dim]"/>
+      </do_if>
+      <do_for_each name="$a" in="$cd.$alerts">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 1, $colSpan = 4, $fontsize = 9, $wordwrap = true, $text = $a, $color = $warn]"/>
+      </do_for_each>
+
+      <!-- 作战行动 -->
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $colSpan = 4, $fontsize = 9, $text = {98201,751}, $color = $head]"/>
+      <do_if value="$cd.$camps.count == 0">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 1, $colSpan = 4, $fontsize = 9, $text = {98201,752}, $color = $dim]"/>
+      </do_if>
+      <do_for_each name="$c" in="$cd.$camps">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 1, $colSpan = 4, $fontsize = 9, $wordwrap = true, $text = $c, $color = $body]"/>
+      </do_for_each>
+
+      <!-- 舰队编组(点“呼叫”接通领队) -->
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $colSpan = 4, $fontsize = 9, $text = {98201,754}, $color = $head]"/>
+      <do_if value="$cd.$fleets.count == 0">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 1, $colSpan = 4, $fontsize = 9, $text = {98201,755}, $color = $dim]"/>
+      </do_if>
+      <do_for_each name="$f" in="$cd.$fleets">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 1, $colSpan = 3, $fontsize = 9, $wordwrap = true, $text = $f.$text, $color = $body]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+          param="table[$col = 4, $text = table[$text = {98201,770}, $halign = 'center'],
+                       $active = $f.$call gt 0, $echo = $f.$call, $onClick = On_Cmd_Call]"/>
+      </do_for_each>
+
+      <!-- 空间站 -->
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $colSpan = 4, $fontsize = 9, $text = {98201,757}, $color = $head]"/>
+      <do_if value="$cd.$stations == 0">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 1, $colSpan = 4, $fontsize = 9, $text = {98201,758}, $color = $dim]"/>
+      </do_if>
+      <do_elseif value="$cd.$stissues.count == 0">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 1, $colSpan = 4, $fontsize = 9, $text = {98201,801}, $color = $dim]"/>
+      </do_elseif>
+      <do_for_each name="$si" in="$cd.$stissues">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 1, $colSpan = 4, $fontsize = 9, $wordwrap = true,
+                       $text = {98201,759}.[$si.$name, $si.$text], $color = $warn]"/>
+      </do_for_each>
+
+      <!-- 总督动态 -->
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $colSpan = 4, $fontsize = 9, $text = {98201,760}, $color = $head]"/>
+      <do_if value="@md.AI_Comms_Gov.Globals.$On != true">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 1, $colSpan = 4, $fontsize = 9, $wordwrap = true, $text = {98201,761}, $color = $dim]"/>
+      </do_if>
+      <do_else>
+        <do_if value="$cd.$govlast != ''">
+          <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+          <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+            param="table[$col = 1, $colSpan = 4, $fontsize = 9, $text = {98201,802}.[$cd.$govlast], $color = $dim]"/>
+        </do_if>
+        <do_for_each name="$g" in="$cd.$govrows">
+          <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+          <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+            param="table[$col = 1, $colSpan = 4, $fontsize = 9, $wordwrap = true, $text = {98201,762}.[$g], $color = $body]"/>
+        </do_for_each>
+      </do_else>
+
+      <include_actions ref="Render_Separator"/>
+
+    </actions>
+  </library>
+
+  <!-- 调用前设置 $obj; 结果放在 $reltext / $relcolor -->
+  <library name="Relation_Text">
+    <actions>
+      <set_value name="$reltext" exact="''"/>
+      <set_value name="$relcolor" exact="table[$r = 200, $g = 200, $b = 200, $a = 100]"/>
+      <set_value name="$rel" exact="@$obj.trueowner.relationto.{faction.player}"/>
+      <set_value name="$relui" exact="@$obj.trueowner.relation.{$rel}.uivalue"/>
+      <do_if value="$relui != null">
+        <set_value name="$relui" exact="($relui)i"/>
+        <set_value name="$reltext" exact="{98201,681}.[(if $relui gt 0 then '+' else ''), $relui]"/>
+        <do_if value="$relui ge 10">
+          <set_value name="$relcolor" exact="table[$r = 120, $g = 230, $b = 140, $a = 100]"/>
+        </do_if>
+        <do_elseif value="$relui le -10">
+          <set_value name="$relcolor" exact="table[$r = 255, $g = 110, $b = 100, $a = 100]"/>
+        </do_elseif>
+      </do_if>
+    </actions>
+  </library>
+
+  <library name="Render_Separator">
+    <actions>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $colSpan = 4, $height = 'Helper.borderSize', $fontsize = 1,
+                     $cellBGColor = table[$r = 110, $g = 180, $b = 235, $a = 60]]"/>
+    </actions>
+  </library>
+
+  <!-- ========== 通话视图 ========== -->
+  <library name="Render_Chat">
+    <actions>
+      <!-- 势力 / 位置 / 关系 -->
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $colSpan = 3, $text = $info, $fontsize = 9,
+                     $color = table[$r = 170, $g = 200, $b = 225, $a = 100]]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 4, $text = $reltext, $halign = 'right', $fontsize = 9, $color = $relcolor]"/>
+
+      <include_actions ref="Render_Separator"/>
+
+      <!-- 对话记录: 显示 6 条, Globals.$Scroll = 往回翻了几条 -->
+      <include_actions ref="Clamp_Scroll"/>
+      <set_value name="$n" exact="Globals.$Lines.count"/>
+      <set_value name="$last" exact="$n - Globals.$Scroll"/>
+      <set_value name="$first" exact="if $last gt 6 then $last - 5 else 1"/>
+      <do_if value="$n == 0">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 1, $colSpan = 4, $text = (if $live then {98201,682} else {98201,683}), $fontsize = 10,
+                       $color = table[$r = 150, $g = 170, $b = 190, $a = 100]]"/>
+      </do_if>
+      <set_value name="$i" exact="$first"/>
+      <do_while value="$n gt 0 and $i le $last">
+        <set_value name="$ln" exact="Globals.$Lines.{$i}"/>
+        <do_if value="$ln.$who == 'npc'">
+          <set_value name="$txt" exact="'%s: %s'.[@$ln.$speaker, $ln.$text]"/>
+          <set_value name="$col" exact="table[$r = 150, $g = 215, $b = 255, $a = 100]"/>
+        </do_if>
+        <do_elseif value="$ln.$who == 'player'">
+          <set_value name="$txt" exact="{98201,684}.[$ln.$text]"/>
+          <set_value name="$col" exact="table[$r = 235, $g = 235, $b = 235, $a = 100]"/>
+        </do_elseif>
+        <do_elseif value="$ln.$who == 'old'">
+          <set_value name="$txt" exact="'%s'.[$ln.$text]"/>
+          <set_value name="$col" exact="table[$r = 150, $g = 160, $b = 170, $a = 85]"/>
+        </do_elseif>
+        <do_else>
+          <set_value name="$txt" exact="'%s'.[$ln.$text]"/>
+          <set_value name="$col" exact="table[$r = 240, $g = 200, $b = 110, $a = 100]"/>
+        </do_else>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 1, $colSpan = 4, $text = $txt, $fontsize = 10, $wordwrap = true, $color = $col]"/>
+        <set_value name="$i" operation="add"/>
+      </do_while>
+
+      <!-- 状态行 -->
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $colSpan = 4, $fontsize = 9,
+                     $text = (if Globals.$Waiting then {98201,685} else ''),
+                     $color = table[$r = 150, $g = 215, $b = 255, $a = 70]]"/>
+
+      <!-- 翻看记录(超过 6 条才显示) -->
+      <do_if value="$n gt 6">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+          param="table[$col = 1, $text = table[$text = {98201,686}, $halign = 'center'],
+                       $active = $first gt 1, $echo = 'up', $onClick = On_Scroll]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 2, $colSpan = 2, $halign = 'center', $fontsize = 9,
+                       $text = {98201,687}.[$first, $last, $n],
+                       $color = table[$r = 150, $g = 170, $b = 190, $a = 100]]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+          param="table[$col = 4, $text = table[$text = {98201,688}, $halign = 'center'],
+                       $active = Globals.$Scroll gt 0, $echo = 'bottom', $onClick = On_Scroll]"/>
+      </do_if>
+
+      <!-- 对方委托任务: 接受 / 拒绝 -->
+      <!-- 部下提出的计划: 列出内容, 执行 / 取消 -->
+      <do_if value="@Globals.$Plan.$items.count gt 0">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 1, $colSpan = 4, $fontsize = 9, $text = {98201,689},
+                       $color = table[$r = 255, $g = 215, $b = 120, $a = 100]]"/>
+        <do_for_each name="$pl" in="Globals.$Plan.$lines">
+          <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+          <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+            param="table[$col = 1, $colSpan = 4, $fontsize = 9, $wordwrap = true, $text = $pl,
+                         $color = table[$r = 240, $g = 220, $b = 170, $a = 100]]"/>
+        </do_for_each>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+          param="table[$col = 1, $colSpan = 3,
+                       $text = table[$text = (if Globals.$Plan.$cost gt 0 then {98201,690}.[Globals.$Plan.$cost] else {98201,691}),
+                                     $halign = 'center', $color = table[$r = 140, $g = 230, $b = 160, $a = 100]],
+                       $onClick = On_Plan_Exec]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+          param="table[$col = 4, $text = table[$text = {98201,692}, $halign = 'center'], $onClick = On_Plan_Cancel]"/>
+      </do_if>
+
+      <do_if value="@Globals.$Offer.$reward and @Globals.$Offer.$giver == $t">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+          param="table[$col = 1, $colSpan = 3,
+                       $text = table[$text = {98201,693}.[Globals.$Offer.$title, Globals.$Offer.$reward, Globals.$Offer.$minutes],
+                                     $halign = 'center', $color = table[$r = 140, $g = 230, $b = 160, $a = 100]],
+                       $onClick = On_Accept]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+          param="table[$col = 4, $text = table[$text = {98201,694}, $halign = 'center'], $onClick = On_Decline]"/>
+      </do_if>
+
+      <!-- 对方索要钱款: 支付 / 拒绝 -->
+      <do_if value="@Globals.$Demand.$amount and @Globals.$Demand.$object == $t">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+          param="table[$col = 1, $colSpan = 3,
+                       $text = table[$text = {98201,695}.[Globals.$Demand.$amount, Globals.$Demand.$reason], $halign = 'center',
+                                     $color = table[$r = 255, $g = 215, $b = 120, $a = 100]],
+                       $onClick = On_Pay]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+          param="table[$col = 4, $text = table[$text = {98201,694}, $halign = 'center'], $onClick = On_Refuse]"/>
+      </do_if>
+
+      <!-- 输入框(重建时带上没打完的草稿) -->
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_EditBox"
+        param="table[$col = 1, $colSpan = 4, $id = 'ai_comms_input',
+                     $height = 30,
+                     $text = table[$text = (if $live then '%s'.[Globals.$Draft] else ''), $fontsize = 10, $x = 6],
+                     $defaultText = (if $live then {98201,696} else {98201,678}),
+                     $active = $live,
+                     $maxChars = 200,
+                     $selectTextOnActivation = false,
+                     $bgColor = table[$r = 10, $g = 30, $b = 50, $a = 80],
+                     $onTextChanged = On_Text_Changed,
+                     $onEditBoxDeactivated = On_Input]"/>
+
+      <!-- 输入框和按钮之间留一点空 -->
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $colSpan = 4, $height = 4, $fontsize = 1]"/>
+
+      <!-- 离线模式: 对方建议的快捷命令(每行 2 个) -->
+      <do_if value="$live">
+        <set_value name="$si" exact="0"/>
+        <do_for_each name="$sg" in="(if Globals.$Suggest and Globals.$Suggest.count gt 0 then Globals.$Suggest else [{98201,697}, {98201,698}, {98201,699}, {98201,700}])">
+          <do_if value="$si == 0 or $si == 2">
+            <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+          </do_if>
+          <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+            param="table[$col = (if $si == 0 or $si == 2 then 1 else 3), $colSpan = 2,
+                         $text = table[$text = $sg, $halign = 'center', $color = table[$r = 170, $g = 215, $b = 255, $a = 100]],
+                         $echo = $sg, $onClick = On_Quick]"/>
+          <set_value name="$si" operation="add"/>
+        </do_for_each>
+      </do_if>
+
+      <!-- 快捷按钮 -->
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 1, $text = table[$text = {98201,701}, $halign = 'center'], $active = $live,
+                     $echo = {98201,702}, $onClick = On_Quick]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 2, $text = table[$text = {98201,703}, $halign = 'center'], $active = $live,
+                     $echo = {98201,704}, $onClick = On_Quick]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 3, $text = table[$text = {98201,705}, $halign = 'center'], $active = $live,
+                     $echo = {98201,706}, $onClick = On_Quick]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 4, $text = table[$text = (if $live then {98201,707} else {98201,708}), $halign = 'center',
+                                             $color = table[$r = 255, $g = 150, $b = 140, $a = 100]],
+                     $echo = '/bye', $onClick = On_Quick]"/>
+
+      <!-- 可发现性(P0-5): 随时能看“我能做什么”, 或让部下一句话汇报 -->
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 1, $colSpan = 2, $text = table[$text = {98201,699}, $halign = 'center'], $active = $live,
+                     $echo = {98201,709}, $onClick = On_Quick]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 3, $colSpan = 2, $text = table[$text = {98201,700}, $halign = 'center'], $active = $live,
+                     $echo = {98201,700}, $onClick = On_Quick]"/>
+
+      <!-- 2026-11-06 AI 模式按钮: 自动(能连 DeepSeek 就用, 连不上改离线)/ 在线 / 离线; 当前模式高亮, 不能点 -->
+      <set_value name="$mode" exact="if player.entity.$ai_comms_mode? and (player.entity.$ai_comms_mode == 'offline' or player.entity.$ai_comms_mode == 'online') then player.entity.$ai_comms_mode else 'auto'"/>
+      <set_value name="$oncolor" exact="table[$r = 150, $g = 230, $b = 160, $a = 100]"/>
+      <set_value name="$offcolor" exact="table[$r = 170, $g = 190, $b = 210, $a = 100]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $fontsize = 9, $text = {98201,710}, $color = table[$r = 170, $g = 200, $b = 225, $a = 100]]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 2, $active = $mode != 'auto', $echo = 'auto', $onClick = On_Mode,
+                     $text = table[$text = (if $mode == 'auto' then {98201,711} else {98201,712}), $halign = 'center', $color = (if $mode == 'auto' then $oncolor else $offcolor)]]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 3, $active = $mode != 'online', $echo = 'online', $onClick = On_Mode,
+                     $text = table[$text = (if $mode == 'online' then {98201,713} else {98201,714}), $halign = 'center', $color = (if $mode == 'online' then $oncolor else $offcolor)]]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 4, $active = $mode != 'offline', $echo = 'offline', $onClick = On_Mode,
+                     $text = table[$text = (if $mode == 'offline' then {98201,715} else {98201,716}), $halign = 'center', $color = (if $mode == 'offline' then $oncolor else $offcolor)]]"/>
+
+      <!-- 总督在任时: 自动执行开关(关掉 = 维克托只巡视, 提建议, 玩家自己动手管理) -->
+      <!-- 2026-11-07: 总督没在任时这一行也显示, 换成“开启总督”按钮(之前整行藏起来, 用户以为开关丢了) -->
+      <do_if value="not @md.AI_Comms_Gov.Globals.$On">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+          param="table[$col = 1, $colSpan = 2,
+                       $text = table[$text = {98201,717}, $halign = 'center',
+                                     $color = table[$r = 170, $g = 190, $b = 210, $a = 100]],
+                       $echo = 'gov_on', $onClick = On_Gov_On]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 3, $colSpan = 2, $fontsize = 8, $wordwrap = true,
+                       $text = {98201,718},
+                       $color = table[$r = 130, $g = 150, $b = 170, $a = 80]]"/>
+      </do_if>
+      <do_if value="@md.AI_Comms_Gov.Globals.$On">
+        <set_value name="$govauto" exact="not md.AI_Comms_Gov.Globals.$Auto? or (typeof md.AI_Comms_Gov.Globals.$Auto) == datatype.null or md.AI_Comms_Gov.Globals.$Auto == true"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+          param="table[$col = 1, $colSpan = 2,
+                       $text = table[$text = (if $govauto then {98201,719} else {98201,720}), $halign = 'center',
+                                     $color = (if $govauto then table[$r = 150, $g = 230, $b = 160, $a = 100] else table[$r = 255, $g = 190, $b = 120, $a = 100])],
+                       $echo = 'gov_auto', $onClick = On_Gov_Auto]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 3, $colSpan = 2, $fontsize = 8, $wordwrap = true,
+                       $text = (if $govauto then {98201,721} else {98201,722}),
+                       $color = table[$r = 130, $g = 150, $b = 170, $a = 80]]"/>
+      </do_if>
+
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 1, $colSpan = 2, $text = table[$text = {98201,738}, $halign = 'center'],
+                     $color = table[$r = 170, $g = 215, $b = 255, $a = 100],
+                     $echo = 'command', $onClick = On_View]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 3, $colSpan = 2, $text = table[$text = {98201,680}, $halign = 'center'], $echo = 'contacts', $onClick = On_View]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $colSpan = 4, $halign = 'right', $fontsize = 8,
+                     $text = (if Globals.$Offline then {98201,723} else {98201,724}),
+                     $color = table[$r = 130, $g = 150, $b = 170, $a = 80]]"/>
+    </actions>
+  </library>
+
+  <!-- ========== 通讯录视图 ========== -->
+  <library name="Render_Contacts">
+    <actions>
+      <include_actions ref="Remember_Contact"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $colSpan = 4, $fontsize = 9,
+                     $text = (if $live then {98201,725} + $name else {98201,726}),
+                     $color = table[$r = 170, $g = 200, $b = 225, $a = 100]]"/>
+      <include_actions ref="Render_Separator"/>
+
+      <do_if value="Globals.$Contacts.count == 0">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 1, $colSpan = 4, $fontsize = 10, $wordwrap = true,
+                       $text = {98201,727},
+                       $color = table[$r = 150, $g = 170, $b = 190, $a = 100]]"/>
+      </do_if>
+      <set_value name="$busy" exact="@md.AI_Comms.Globals.$Busy == true"/>
+      <!-- 按钮的 echo 只放序号(对象不经过 Lua), 点击时到这份快照里取 -->
+      <set_value name="Globals.$ContactView" exact="Globals.$Contacts.clone"/>
+      <set_value name="$idx" exact="0"/>
+      <do_for_each name="$c" in="Globals.$ContactView">
+        <set_value name="$idx" operation="add"/>
+        <set_value name="$obj" exact="$c"/>
+        <include_actions ref="Relation_Text"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 1, $colSpan = 2, $fontsize = 10,
+                       $text = '%s'.[$c.knownname],
+                       $color = table[$r = 150, $g = 215, $b = 255, $a = 100]]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+          param="table[$col = 3, $fontsize = 8,
+                       $text = '%s | %s %s'.[@$c.trueowner.knownname, @$c.sector.knownname, $reltext],
+                       $color = $relcolor]"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+          param="table[$col = 4,
+                       $text = table[$text = (if $c == $t then {98201,728} else {98201,729}), $halign = 'center'],
+                       $active = $c != $t and not $busy,
+                       $echo = $idx, $onClick = On_Call_Contact]"/>
+      </do_for_each>
+
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row" param="table[$selectable = false]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Text"
+        param="table[$col = 1, $colSpan = 4, $height = 4, $fontsize = 1]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Add_Row"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 1, $colSpan = 2,
+                     $text = table[$text = (if $live then {98201,730} else {98201,731}), $halign = 'center'],
+                     $echo = 'chat', $onClick = On_View]"/>
+      <signal_cue_instantly cue="md.Simple_Menu_API.Make_Button"
+        param="table[$col = 4, $text = table[$text = {98201,708}, $halign = 'center'], $echo = 'close', $onClick = On_View]"/>
+    </actions>
+  </library>
+
+  <!-- ================= 面板事件 ================= -->
+  <cue name="On_Input" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <do_if value="event.param.$wasconfirmed">
+        <do_if value="@event.param.$text != '' and event.param.$text != null">
+          <!-- 回车发出一句: 保持“打字状态”, 面板重建后光标回到输入框 -->
+          <set_value name="Globals.$Typing" exact="true"/>
+          <set_value name="Globals.$Draft" exact="''"/>
+          <signal_cue_instantly cue="md.AI_Comms.Panel_Say" param="event.param.$text"/>
+        </do_if>
+        <do_else>
+          <!-- 空着回车 = 不想打字了, 回到飞行 -->
+          <set_value name="Globals.$Typing" exact="false"/>
+        </do_else>
+      </do_if>
+      <!--
+        没确认就失去焦点: Esc / 点了别处 -> 不再抢焦点.
+        但面板重建时旧输入框被销毁也会触发这里, 刚重建过的 0.6 秒内不算.
+      -->
+      <do_elseif value="player.age - Globals.$LastRender gt 0.6s">
+        <set_value name="Globals.$Typing" exact="false"/>
+        <do_if value="@event.param.$text">
+          <set_value name="Globals.$Draft" exact="'%s'.[event.param.$text]"/>
+        </do_if>
+      </do_elseif>
+    </actions>
+  </cue>
+
+  <!-- 记下没打完的字, 面板重建时放回去 -->
+  <cue name="On_Text_Changed" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <set_value name="Globals.$Draft" exact="'%s'.[@event.param.$text]"/>
+    </actions>
+  </cue>
+
+  <cue name="On_Scroll" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="Globals.$Typing" exact="false"/>
+      <do_if value="event.param.$echo == 'up'">
+        <set_value name="Globals.$Scroll" operation="add" exact="5"/>
+      </do_if>
+      <do_else>
+        <set_value name="Globals.$Scroll" exact="0"/>
+      </do_else>
+      <include_actions ref="Clamp_Scroll"/>
+      <include_actions ref="Request_Render"/>
+    </actions>
+  </cue>
+
+  <cue name="On_View" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="Globals.$Typing" exact="false"/>
+      <do_if value="event.param.$echo == 'close'">
+        <signal_cue_instantly cue="md.Simple_Menu_API.Close_Menu"/>
+      </do_if>
+      <do_else>
+        <set_value name="Globals.$View" exact="event.param.$echo"/>
+        <set_value name="Globals.$CmdOpen" exact="event.param.$echo == 'command'"/>
+        <include_actions ref="Request_Render"/>
+      </do_else>
+    </actions>
+  </cue>
+
+  <!-- ================= 指挥中枢(M25, 2026-11-13) ================= -->
+
+  <!-- 舰队行上的“呼叫”: 接通舰队领队(或第一个成员) -->
+  <cue name="On_Cmd_Call" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <set_value name="$ce" exact="(event.param.$echo)i"/>
+      <do_if value="Globals.$CmdScan? and Globals.$CmdScan.$fleetcall? and $ce gt 0
+                    and $ce le Globals.$CmdScan.$fleetcall.count">
+        <set_value name="$c" exact="Globals.$CmdScan.$fleetcall.{$ce}"/>
+        <do_if value="@$c.exists">
+          <set_value name="Globals.$CmdOpen" exact="false"/>
+          <signal_cue_instantly cue="md.AI_Comms.Start_Call" param="table[$object = $c]"/>
+        </do_if>
+      </do_if>
+    </actions>
+  </cue>
+
+  <!-- 指挥中枢底部的动作按钮 -->
+  <cue name="On_Cmd_Action" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <set_value name="$a" exact="'%s'.[event.param.$echo]"/>
+      <do_if value="$a == 'sitrep'">
+        <signal_cue_instantly cue="Sitrep"/>
+      </do_if>
+      <do_elseif value="$a == 'rally' or $a == 'defend' or $a == 'hold'">
+        <signal_cue_instantly cue="Broadcast" param="table[$mode = $a]"/>
+      </do_elseif>
+      <do_elseif value="$a == 'gov'">
+        <set_value name="Globals.$CmdOpen" exact="false"/>
+        <signal_cue_instantly cue="md.AI_Comms.Start_Gov_Call"/>
+      </do_elseif>
+      <do_elseif value="$a == 'contacts'">
+        <set_value name="Globals.$View" exact="'contacts'"/>
+        <set_value name="Globals.$CmdOpen" exact="false"/>
+        <include_actions ref="Request_Render"/>
+      </do_elseif>
+      <do_elseif value="$a == 'chat'">
+        <set_value name="Globals.$View" exact="'chat'"/>
+        <set_value name="Globals.$CmdOpen" exact="false"/>
+        <include_actions ref="Request_Render"/>
+      </do_elseif>
+      <do_elseif value="$a == 'close'">
+        <set_value name="Globals.$CmdOpen" exact="false"/>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Close_Menu"/>
+      </do_elseif>
+    </actions>
+  </cue>
+
+  <!-- 面板开着指挥视图时每 20 秒刷新一次(战况会变; 关了就不刷.10 秒太勤, 鼠标在按钮上时容易被重建顶掉) -->
+  <cue name="Cmd_Tick" instantiate="true" checkinterval="20s">
+    <conditions>
+      <check_value value="@Globals.$CmdOpen == true and Globals.$View == 'command'"/>
+    </conditions>
+    <actions>
+      <include_actions ref="Request_Render"/>
+    </actions>
+  </cue>
+
+  <!--
+    战情简报(/sitrep 或指挥中枢按钮): 不用大模型, 按实时数据写成军情简报, 
+    同时进聊天窗口, 左下角通知和日志簿“指挥部日志”.
+  -->
+  <cue name="Sitrep" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <include_actions ref="Scan_Command"/>
+      <set_value name="$cd" exact="Globals.$CmdScan"/>
+
+      <set_value name="$threat" exact="{98201,786}"/>
+      <do_if value="$cd.$alerts.count gt 0">
+        <set_value name="$threat" exact="''"/>
+        <do_for_each name="$a" in="$cd.$alerts">
+          <set_value name="$threat" exact="$threat + (if $threat != '' then '; ' else '') + $a"/>
+        </do_for_each>
+      </do_if>
+
+      <set_value name="$ops" exact="{98201,787}"/>
+      <do_if value="$cd.$camps.count gt 0">
+        <set_value name="$ops" exact="''"/>
+        <do_for_each name="$c" in="$cd.$camps">
+          <set_value name="$ops" exact="$ops + (if $ops != '' then '; ' else '') + $c"/>
+        </do_for_each>
+      </do_if>
+
+      <set_value name="$advice" exact="{98201,793}"/>
+      <do_if value="$cd.$alerts.count gt 0">
+        <set_value name="$advice" exact="{98201,790}.[$cd.$alertsecs.{1}]"/>
+      </do_if>
+      <do_elseif value="$cd.$stissues.count gt 0">
+        <set_value name="$advice" exact="{98201,791}.[$cd.$stissues.{1}.$name, $cd.$stissues.{1}.$text]"/>
+      </do_elseif>
+      <do_elseif value="$cd.$damaged gt 0">
+        <set_value name="$advice" exact="{98201,792}"/>
+      </do_elseif>
+
+      <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,778}.[$cd.$time]"/>
+      <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,779}"/>
+      <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,780}.[$threat]"/>
+      <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,781}.[$ops]"/>
+      <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,782}.[{98201,788}.[$cd.$fleetn, $cd.$wars, $cd.$damaged]]"/>
+      <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,783}.[{98201,789}.[$cd.$stations, $cd.$issuecount]]"/>
+      <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,784}.[$advice]"/>
+      <write_to_logbook category="upkeep" title="{98201,796}"
+        text="{98201,778}.[$cd.$time] + ' - ' + {98201,780}.[$threat] + '; ' + {98201,784}.[$advice]"/>
+      <show_notification text="{98201,794}"/>
+      <debug_text text="'AI_Comms: sitrep (%s alerts, %s ops, %s stations)'.[$cd.$alerts.count, $cd.$campn, $cd.$stations]" filter="general"/>
+    </actions>
+  </cue>
+
+  <!--
+    全频道广播(指挥中枢按钮): 对“预备队”战舰下命令.
+    预备队 = 自己的战舰, 当前没有任务, 不归任何舰队/作战计划, 指挥官 15 分钟内没亲自指挥过的.
+    只动预备队, 不碰正在巡逻/护卫的战舰, 也不碰舰队和贸易船; 按钮就是命令, 不再弹计划面板.
+  -->
+  <cue name="Broadcast" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="$mode" exact="'%s'.[event.param.$mode]"/>
+
+      <!-- 20 秒冷却, 避免连点把舰队来回折腾 -->
+      <do_if value="Globals.$LastBroadcast gt 0s and player.age - Globals.$LastBroadcast lt 20s">
+        <set_value name="$left" exact="((20s - (player.age - Globals.$LastBroadcast)) / 1s)i"/>
+        <set_value name="$cmsg" exact="{98201,775}.[$left]"/>
+        <signal_cue_instantly cue="md.Chat_Window_API.Print" param="$cmsg"/>
+        <show_notification text="$cmsg"/>
+      </do_if>
+      <do_elseif value="$mode == 'rally' and not @player.occupiedship.exists">
+        <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,776}"/>
+        <show_notification text="{98201,776}"/>
+      </do_elseif>
+      <do_else>
+        <!-- 回防目标: 总部; 没有就第一座自己的站 -->
+        <set_value name="$hq" exact="@player.headquarters"/>
+        <do_if value="not @$hq.exists or not $hq.isplayerowned">
+          <find_station_by_true_owner name="$pst" faction="faction.player" space="player.galaxy" multiple="true"/>
+          <set_value name="$hq" exact="if $pst.count gt 0 then $pst.{1} else null"/>
+        </do_if>
+        <do_if value="$mode == 'defend' and not @$hq.exists">
+          <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,777}"/>
+          <show_notification text="{98201,777}"/>
+        </do_if>
+        <do_else>
+          <set_value name="Globals.$LastBroadcast" exact="player.age"/>
+          <set_value name="$camps" exact="if md.AI_Comms_Fleet.Globals.$Campaigns? then md.AI_Comms_Fleet.Globals.$Campaigns else []"/>
+          <set_value name="$fleets" exact="if md.AI_Comms_Fleet.Globals.$Fleets? then md.AI_Comms_Fleet.Globals.$Fleets else []"/>
+          <find_ship_by_true_owner name="$bships" faction="faction.player" space="player.galaxy" multiple="true"/>
+          <set_value name="$ok" exact="0"/>
+          <do_for_each name="$s" in="$bships">
+            <set_value name="$use" exact="false"/>
+            <do_if value="@$s.exists and $s.isplayerowned and $s != player.occupiedship
+                          and not $s.isclass.ship_xs and @$s.primarypurpose == purpose.fight
+                          and not @$s.commander.exists and not @$s.order.exists">
+              <set_value name="$use" exact="true"/>
+              <!-- 正在作战计划里的不动 -->
+              <do_for_each name="$cp" in="$camps">
+                <do_if value="$cp.$fleet.indexof.{$s} != 0">
+                  <set_value name="$use" exact="false"/>
+                </do_if>
+              </do_for_each>
+              <!-- 正在舰队里的不动 -->
+              <do_for_each name="$fl" in="$fleets">
+                <do_for_each name="$m" in="$fl.$members">
+                  <do_if value="$m.$ship == $s">
+                    <set_value name="$use" exact="false"/>
+                  </do_if>
+                </do_for_each>
+              </do_for_each>
+              <!-- 指挥官刚亲自指挥过的不动 -->
+              <do_if value="md.AI_Comms_Fleet.Globals.$Manual? and md.AI_Comms_Fleet.Globals.$Manual.{$s}?
+                            and player.age - md.AI_Comms_Fleet.Globals.$Manual.{$s} lt 900s">
+                <set_value name="$use" exact="false"/>
+              </do_if>
+              <do_if value="$use">
+                <do_if value="$mode == 'rally'">
+                  <cancel_all_orders object="$s"/>
+                  <create_order object="$s" id="'Escort'" immediate="true">
+                    <param name="target" value="player.occupiedship"/>
+                  </create_order>
+                </do_if>
+                <do_elseif value="$mode == 'defend'">
+                  <cancel_all_orders object="$s"/>
+                  <create_order object="$s" id="'AssignCommander'" immediate="true">
+                    <param name="commander" value="$hq"/>
+                    <param name="assignment" value="assignment.defence"/>
+                  </create_order>
+                </do_elseif>
+                <do_else>
+                  <cancel_all_orders object="$s"/>
+                  <create_order object="$s" id="'Wait'" immediate="true"/>
+                </do_else>
+                <set_value name="$ok" operation="add"/>
+              </do_if>
+            </do_if>
+          </do_for_each>
+          <debug_text text="'AI_Comms: broadcast %s -> %s warships'.[$mode, $ok]" filter="general"/>
+          <do_if value="$ok == 0">
+            <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,774}"/>
+            <show_notification text="{98201,774}"/>
+          </do_if>
+          <do_else>
+            <set_value name="$mtext" exact="if $mode == 'rally' then {98201,764} else (if $mode == 'defend' then {98201,765} else {98201,766})"/>
+            <set_value name="$msg" exact="{98201,773}.[$mtext, $ok]"/>
+            <signal_cue_instantly cue="md.Chat_Window_API.Print" param="$msg"/>
+            <show_notification text="$msg"/>
+            <write_to_logbook category="upkeep" title="{98201,805}" text="$msg"/>
+          </do_else>
+          <include_actions ref="Request_Render"/>
+        </do_else>
+      </do_else>
+    </actions>
+  </cue>
+
+  <!-- 通讯录里点“呼叫”: 挂掉当前通话(如果有), 接通这个对象 -->
+  <cue name="On_Call_Contact" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <set_value name="$c" exact="@Globals.$ContactView.{event.param.$echo}"/>
+      <do_if value="@md.AI_Comms.Globals.$Busy">
+        <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,732}"/>
+      </do_if>
+      <do_elseif value="@$c.exists">
+        <signal_cue_instantly cue="md.AI_Comms.Start_Call" param="table[$object = $c]"/>
+      </do_elseif>
+      <do_else>
+        <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,733}"/>
+        <include_actions ref="Request_Render"/>
+      </do_else>
+    </actions>
+  </cue>
+
+  <cue name="On_Quick" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <do_if value="event.param.$echo == '/bye'">
+        <set_value name="Globals.$Typing" exact="false"/>
+        <do_if value="@md.AI_Comms.Globals.$Target.exists">
+          <signal_cue_instantly cue="md.AI_Comms.Panel_Say" param="'/bye'"/>
+        </do_if>
+        <signal_cue_instantly cue="md.Simple_Menu_API.Close_Menu"/>
+      </do_if>
+      <do_else>
+        <signal_cue_instantly cue="md.AI_Comms.Panel_Say" param="event.param.$echo"/>
+      </do_else>
+    </actions>
+  </cue>
+
+  <cue name="On_Accept" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <do_if value="@Globals.$Offer.$reward">
+        <signal_cue_instantly cue="md.AI_Comms_Missions.Start" param="Globals.$Offer"/>
+        <set_value name="Globals.$Offer" exact="null"/>
+        <signal_cue_instantly cue="md.AI_Comms.Panel_Say" param="{98201,734}"/>
+      </do_if>
+    </actions>
+  </cue>
+
+  <cue name="On_Plan_Exec" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <do_if value="@Globals.$Plan.$items.count gt 0">
+        <set_value name="$plan" exact="Globals.$Plan"/>
+        <set_value name="Globals.$Plan" exact="null"/>
+        <signal_cue_instantly cue="md.AI_Comms_Fleet.Run_Plan" param="$plan"/>
+        <include_actions ref="Request_Render"/>
+      </do_if>
+    </actions>
+  </cue>
+
+  <cue name="On_Plan_Cancel" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <do_if value="@Globals.$Plan.$items">
+        <signal_cue_instantly cue="md.AI_Comms_Fleet.Plan_Cancelled" param="Globals.$Plan"/>
+      </do_if>
+      <set_value name="Globals.$Plan" exact="null"/>
+      <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line" param="table[$who = 'system', $text = {98201,735}]"/>
+    </actions>
+  </cue>
+
+  <cue name="On_Decline" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <set_value name="Globals.$Offer" exact="null"/>
+      <signal_cue_instantly cue="md.AI_Comms.Panel_Say" param="{98201,736}"/>
+    </actions>
+  </cue>
+
+  <cue name="On_Pay" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <do_if value="@Globals.$Demand.$amount">
+        <signal_cue_instantly cue="md.AI_Comms_Actions.Pay" param="Globals.$Demand"/>
+      </do_if>
+    </actions>
+  </cue>
+
+  <cue name="On_Refuse" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <set_value name="Globals.$Demand" exact="null"/>
+      <signal_cue_instantly cue="md.AI_Comms.Panel_Say" param="{98201,737}"/>
+    </actions>
+  </cue>
+
+  <!--
+    面板被关掉.刷新时旧面板被替换也会走到这里(刚重建过), 那种情况什么都不做; 
+    玩家自己点了关闭, 就别再抢输入焦点.关闭面板不挂断.
+  -->
+  <!-- 别的脚本改了面板上显示的状态(例如跟维克托通话时他改了自动执行开关): 正在通话就重画面板 -->
+  <cue name="Refresh" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <do_if value="@md.AI_Comms.Globals.$Target.exists">
+        <include_actions ref="Request_Render"/>
+      </do_if>
+    </actions>
+  </cue>
+
+  <!-- 2026-11-06 面板上的 AI 模式按钮: 交给聊天命令 /aimode(同一套处理和提示), 然后重画面板 -->
+  <cue name="On_Mode" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="$m" exact="'%s'.[event.param.$echo]"/>
+      <do_if value="$m == 'auto' or $m == 'online' or $m == 'offline'">
+        <signal_cue_instantly cue="md.AI_Comms.Panel_Say" param="'/aimode ' + $m"/>
+        <!-- 底部提示马上跟着变(自动模式要等下一句回复才知道走的是哪边) -->
+        <do_if value="$m == 'offline'">
+          <set_value name="Globals.$Offline" exact="true"/>
+        </do_if>
+        <do_elseif value="$m == 'online'">
+          <set_value name="Globals.$Offline" exact="false"/>
+        </do_elseif>
+      </do_if>
+      <include_actions ref="Request_Render"/>
+    </actions>
+  </cue>
+
+  <!-- 2026-11-07 面板上的“开启总督”按钮(同 /aigov 开启; 没有空间站时 Gov.Set 会在聊天窗口说明) -->
+  <cue name="On_Gov_On" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <signal_cue_instantly cue="md.AI_Comms_Gov.Set" param="table[$on = true]"/>
+      <include_actions ref="Request_Render"/>
+    </actions>
+  </cue>
+
+  <!-- 2026-11-06 面板底部“总督自动执行”开关 -->
+  <cue name="On_Gov_Auto" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <signal_cue_instantly cue="md.AI_Comms_Gov.Set_Auto" param="null"/>
+      <include_actions ref="Request_Render"/>
+    </actions>
+  </cue>
+
+  <cue name="On_Panel_Closed" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <debug_text text="'AI_Comms: panel closed (%s)'.[@event.param.$reason]" filter="general"/>
+      <do_if value="not @Globals.$RenderPending and player.age - @Globals.$LastRender gt 0.6s">
+        <set_value name="Globals.$Typing" exact="false"/>
+        <set_value name="Globals.$CmdOpen" exact="false"/>
+        <set_value name="Globals.$PanelUp" exact="false"/>
+      </do_if>
+    </actions>
+  </cue>
+
+</cues>
+</mdscript>

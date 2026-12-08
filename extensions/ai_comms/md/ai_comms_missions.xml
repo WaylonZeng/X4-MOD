@@ -1,0 +1,349 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<mdscript name="AI_Comms_Missions" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="md.xsd">
+<!--
+X4 AI Comms - NPC 委托任务(M12)
+
+玩家在通讯面板上点“接受”后, AI_Comms_UI 发来 Start(param = 任务表): 
+  $kind    'deliver'(送货, 委托人是空间站)/ 'kill'(清剿附近一艘敌对飞船)
+  $giver   委托人(飞船/空间站)
+  $title   任务名      $reward  报酬(整数 Cr)      $minutes 期限(分钟)
+  $ware    货物 id(仅 deliver)  $ware_name 货物名  $amount 数量(仅 deliver)
+
+每个任务是 Run 的一个实例: 创建游戏内任务(任务列表 + 导航标记 + 倒计时), 
+自动判定完成/失败, 结果通过 AI_Comms.Mission_Result 告诉委托人(他会来电).
+
+故意单独成文件: 这里出错不影响对话, 面板和其他动作.
+-->
+<cues>
+
+  <!-- 进行中的委托数量(懒初始化; 读档后由各任务实例自行维护) -->
+  <library name="Init">
+    <actions>
+      <do_if value="not Globals.$Active?">
+        <set_value name="Globals.$Active" exact="0"/>
+      </do_if>
+    </actions>
+  </library>
+
+  <cue name="Globals">
+    <actions>
+      <include_actions ref="Init"/>
+    </actions>
+  </cue>
+
+  <cue name="Start" instantiate="true">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <include_actions ref="Init"/>
+      <do_if value="Globals.$Active ge 3">
+        <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line"
+          param="table[$who = 'system', $text = {98201,652}]"/>
+      </do_if>
+      <do_else>
+        <signal_cue_instantly cue="Run" param="event.param"/>
+      </do_else>
+    </actions>
+  </cue>
+
+  <cue name="Run" instantiate="true" namespace="this">
+    <conditions>
+      <event_cue_signalled/>
+    </conditions>
+    <actions>
+      <set_value name="$M" exact="event.param"/>
+      <set_value name="$giver" exact="$M.$giver"/>
+      <set_value name="$target" exact="null"/>
+      <set_value name="$ware" exact="null"/>
+      <set_value name="$ok" exact="false"/>
+      <set_value name="$reward" exact="[[($M.$reward)i, 1000].max, 500000].min"/>
+      <set_value name="$duration" exact="[[($M.$minutes)i, 10].max, 120].min * 60s"/>
+
+      <do_if value="not @$giver.exists">
+        <debug_text text="'AI_Comms mission: giver gone'" filter="general"/>
+      </do_if>
+
+      <!-- 送货: 把 N 个货物送到委托人的空间站 -->
+      <do_elseif value="$M.$kind == 'deliver'">
+        <set_value name="$ware" exact="@ware.{$M.$ware}"/>
+        <set_value name="$amount" exact="[[($M.$amount)i, 1].max, 5000].min"/>
+        <set_value name="$delivered" exact="0"/>
+        <do_if value="$ware and $giver.isclass.station">
+          <create_mission cue="this" name="'[AI] ' + $M.$title" type="missiontype.trade" faction="$giver.trueowner"
+            reward="$reward * 1Cr" duration="$duration" abortable="true"
+            description="{98201,653}.[$giver.knownname, $amount, $ware.name, $giver.knownname, @$giver.sector.knownname]">
+            <briefing>
+              <objective step="1" action="objective.deliver" object="$giver" text="'%s  x  %s'.[$ware.name, $amount]"/>
+            </briefing>
+          </create_mission>
+          <set_objective_from_briefing cue="this" step="1"/>
+          <set_value name="$ok" exact="true"/>
+        </do_if>
+      </do_elseif>
+
+      <!-- 清剿: 委托人附近离他最近的一艘与他敌对的飞船 -->
+      <do_elseif value="$M.$kind == 'kill'">
+        <do_if value="@$giver.sector.exists">
+          <find_ship name="$cands" space="$giver.sector" sortbydistanceto="$giver" sortlimit="1" multiple="true">
+            <match_relation_to faction="$giver.trueowner" relation="enemy"/>
+            <match owner="faction.player" negate="true"/>
+          </find_ship>
+          <do_if value="$cands.count gt 0">
+            <set_value name="$target" exact="$cands.{1}"/>
+            <create_mission cue="this" name="'[AI] ' + $M.$title" type="missiontype.fight" faction="$giver.trueowner"
+              reward="$reward * 1Cr" duration="$duration" abortable="true"
+              description="{98201,654}.[$giver.knownname, $target.knownname, @$target.sector.knownname]">
+              <briefing>
+                <objective step="1" action="objective.destroy" object="$target"/>
+              </briefing>
+            </create_mission>
+            <set_objective_from_briefing cue="this" step="1"/>
+            <set_value name="$ok" exact="true"/>
+          </do_if>
+        </do_if>
+      </do_elseif>
+
+      <do_if value="$ok">
+        <include_actions ref="Init"/>
+        <set_value name="Globals.$Active" operation="add"/>
+        <!-- P1-8a: 把进行中的委托登记下来, 让 AI 能查询/汇报(也供 /report 和面板用) -->
+        <do_if value="not Globals.$ActiveTasks?">
+          <set_value name="Globals.$ActiveTasks" exact="[]"/>
+        </do_if>
+        <do_if value="not Globals.$TaskSeq?">
+          <set_value name="Globals.$TaskSeq" exact="0"/>
+        </do_if>
+        <set_value name="Globals.$TaskSeq" operation="add"/>
+        <set_value name="$tid" exact="Globals.$TaskSeq"/>
+        <append_to_list name="Globals.$ActiveTasks" exact="table[
+          $tid = $tid, $title = '%s'.[$M.$title], $kind = '%s'.[$M.$kind],
+          $reward = $reward, $minutes = ($duration / 60s)i,
+          $giver = '%s'.[$giver.knownname], $giverid = '%s'.[$giver.idcode],
+          $sector = '%s'.[@$giver.sector.knownname],
+          $ware = (if @$ware then '%s'.[$ware.id] else ''), $warename = (if @$ware then '%s'.[$ware.name] else ''),
+          $amount = (if $M.$kind == 'deliver' then $amount else 0),
+          $started = player.age, $dur = $duration,
+        ]"/>
+        <debug_text text="'AI_Comms mission started: %s (%s) for %s'.[$M.$title, $M.$kind, $giver.knownname]" filter="general"/>
+        <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line"
+          param="table[$who = 'system', $text = {98201,655}.[$M.$title]]"/>
+        <show_notification text="{98201,656}.[$M.$title]"/>
+      </do_if>
+      <do_else>
+        <signal_cue_instantly cue="md.AI_Comms_UI.Add_Line"
+          param="table[$who = 'system', $text = {98201,657}]"/>
+        <cancel_cue cue="this"/>
+      </do_else>
+    </actions>
+    <cues>
+
+      <!-- 送货方式一: 直接把货卖给委托的空间站, 累计数量 -->
+      <cue name="Deliver_Trade" instantiate="true">
+        <conditions>
+          <event_player_trade_completed/>
+          <check_value value="$M.$kind == 'deliver' and $ok and @event.param.buyer == $giver and @event.param.ware == $ware
+                              and @event.param.seller.isplayerowned"/>
+        </conditions>
+        <actions>
+          <do_if value="not $delivered?">
+            <set_value name="$delivered" exact="0"/>
+          </do_if>
+          <set_value name="$delivered" exact="$delivered + event.param.transferredamount"/>
+          <debug_text text="'AI_Comms mission: delivered %s / %s'.[$delivered, $amount]" filter="general"/>
+          <do_if value="$delivered ge $amount">
+            <include_actions ref="Succeed"/>
+          </do_if>
+          <do_else>
+            <signal_cue_instantly cue="md.Chat_Window_API.Print"
+              param="{98201,658}.[$M.$title, $delivered, $amount]"/>
+            <show_notification text="{98201,659}.[$M.$title, $delivered, $amount]"/>
+          </do_else>
+        </actions>
+      </cue>
+
+      <!-- 送货方式二: 带着剩余数量的货飞到空间站外壳 3km 以内, 自动交付(按外壳算, 不按中心) -->
+      <cue name="Deliver_Check" checkinterval="3s">
+        <conditions>
+          <check_value value="$M.$kind == 'deliver' and $ok and @player.occupiedship.exists and @$giver.exists
+                              and player.occupiedship.bboxdistanceto.{$giver} lt 3km
+                              and player.occupiedship.cargo.{$ware}.count ge ($amount - (if $delivered? then $delivered else 0))"/>
+        </conditions>
+        <actions>
+          <!-- 旧版本创建的委托没有 $delivered, 这里补上 -->
+          <do_if value="not $delivered?">
+            <set_value name="$delivered" exact="0"/>
+          </do_if>
+          <set_value name="$need" exact="$amount - $delivered"/>
+          <set_value name="$before" exact="player.occupiedship.cargo.{$ware}.count"/>
+          <remove_cargo object="player.occupiedship" ware="$ware" exact="$need"/>
+          <set_value name="$after" exact="player.occupiedship.cargo.{$ware}.count"/>
+          <debug_text text="'AI_Comms mission: handed over %s x %s, cargo %s -> %s'.[$need, $ware.id, $before, $after]" filter="general"/>
+          <do_if value="$before - $after lt $need">
+            <!-- 没扣成功(理论上不会发生): 不发报酬, 提示一下, 下一轮再试 -->
+            <signal_cue_instantly cue="md.Chat_Window_API.Print"
+              param="{98201,660}.[$M.$title]"/>
+            <reset_cue cue="this"/>
+          </do_if>
+          <do_else>
+            <!-- 货是直接交给对方的, 按均价付货款(报酬另算) -->
+            <set_value name="$goods" exact="($need * $ware.averageprice / 1Cr)i"/>
+            <do_if value="$goods gt 0">
+              <reward_player money="$goods * 1Cr"/>
+              <signal_cue_instantly cue="md.Chat_Window_API.Print"
+                param="{98201,661}.[$ware.name, $need, $goods]"/>
+            </do_if>
+            <include_actions ref="Succeed"/>
+          </do_else>
+        </actions>
+      </cue>
+
+      <!-- 清剿: 玩家亲手击毁目标 -->
+      <cue name="Kill_Check" instantiate="true">
+        <conditions>
+          <event_player_killed_object/>
+          <check_value value="$M.$kind == 'kill' and $target and event.param == $target"/>
+        </conditions>
+        <actions>
+          <include_actions ref="Succeed"/>
+        </actions>
+      </cue>
+
+      <!-- 清剿: 目标被别人打掉了 -> 任务失败(但不扣名声太狠, Python 端只记 -1) -->
+      <cue name="Target_Lost" checkinterval="5s">
+        <conditions>
+          <check_value value="$M.$kind == 'kill' and $ok and not @$target.exists"/>
+        </conditions>
+        <delay exact="2s"/>
+        <actions>
+          <include_actions ref="Fail"/>
+        </actions>
+      </cue>
+
+      <!-- 超时 -->
+      <cue name="Timeout">
+        <delay exact="$duration"/>
+        <actions>
+          <include_actions ref="Fail"/>
+        </actions>
+      </cue>
+
+      <!-- 委托人没了: 任务取消, 不算失败 -->
+      <cue name="Giver_Lost" checkinterval="10s">
+        <conditions>
+          <check_value value="$ok and not @$giver.exists"/>
+        </conditions>
+        <actions>
+          <do_if value="not @$closed">
+          <set_value name="$closed" exact="true"/>
+          <remove_mission cue="namespace" type="aborted"/>
+          <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,662}.[$M.$title]"/>
+          <include_actions ref="Remove_Task"/>
+      <include_actions ref="Dec_Active"/>
+      <cancel_cue cue="namespace"/>
+          </do_if>
+        </actions>
+      </cue>
+
+      <!-- 玩家在任务列表里放弃 -->
+      <cue name="Aborted" instantiate="false">
+        <conditions>
+          <event_mission_aborted cue="namespace"/>
+        </conditions>
+        <actions>
+          <do_if value="not @$closed">
+          <set_value name="$closed" exact="true"/>
+          <signal_cue_instantly cue="md.AI_Comms.Mission_Result"
+            param="table[$giver = $giver, $kind = 'mission_failed', $title = $M.$title, $reward = $reward]"/>
+          <include_actions ref="Remove_Task"/>
+      <include_actions ref="Dec_Active"/>
+      <cancel_cue cue="namespace"/>
+          </do_if>
+        </actions>
+      </cue>
+
+    </cues>
+  </cue>
+
+  <!-- 从“进行中委托”列表里移除($tid 对应本次任务实例) -->
+  <library name="Remove_Task">
+    <actions>
+      <do_if value="@$tid and Globals.$ActiveTasks?">
+        <set_value name="$keep" exact="[]"/>
+        <do_for_each name="$rt" in="Globals.$ActiveTasks">
+          <do_if value="not @$rt.$tid or @$rt.$tid != $tid">
+            <append_to_list name="$keep" exact="$rt"/>
+          </do_if>
+        </do_for_each>
+        <set_value name="Globals.$ActiveTasks" exact="$keep"/>
+      </do_if>
+    </actions>
+  </library>
+
+  <library name="Dec_Active">
+    <actions>
+      <include_actions ref="Init"/>
+      <set_value name="Globals.$Active" exact="[Globals.$Active - 1, 0].max"/>
+    </actions>
+  </library>
+
+  <library name="Succeed">
+    <actions>
+      <do_if value="not @$closed">
+      <set_value name="$closed" exact="true"/>
+      <reward_player money="$reward * 1Cr"/>
+      <remove_mission cue="namespace" type="completed"/>
+      <debug_text text="'AI_Comms mission completed: %s'.[$M.$title]" filter="general"/>
+      <signal_cue_instantly cue="md.Chat_Window_API.Print"
+        param="{98201,663}.[$M.$title, $reward]"/>
+      <show_notification text="{98201,664}.[$M.$title, $reward]"/>
+      <signal_cue_instantly cue="md.AI_Comms.Mission_Result"
+        param="table[$giver = $giver, $kind = 'mission_completed', $title = $M.$title, $reward = $reward]"/>
+      <include_actions ref="Remove_Task"/>
+      <include_actions ref="Dec_Active"/>
+      <cancel_cue cue="namespace"/>
+      </do_if>
+    </actions>
+  </library>
+
+  <library name="Fail">
+    <actions>
+      <do_if value="not @$closed">
+      <set_value name="$closed" exact="true"/>
+      <remove_mission cue="namespace" type="failed"/>
+      <debug_text text="'AI_Comms mission failed: %s'.[$M.$title]" filter="general"/>
+      <signal_cue_instantly cue="md.Chat_Window_API.Print" param="{98201,665}.[$M.$title]"/>
+      <show_notification text="{98201,666}.[$M.$title]"/>
+      <signal_cue_instantly cue="md.AI_Comms.Mission_Result"
+        param="table[$giver = $giver, $kind = 'mission_failed', $title = $M.$title, $reward = $reward]"/>
+      <include_actions ref="Remove_Task"/>
+      <include_actions ref="Dec_Active"/>
+      <cancel_cue cue="namespace"/>
+      </do_if>
+    </actions>
+  </library>
+
+  <!-- P1-8a 对账: 防止引擎自己结束任务/读档边界导致 $Active 与登记表不一致; 顺手清掉超时的僵尸记录 -->
+  <cue name="Reconcile" instantiate="true" checkinterval="60s">
+    <conditions>
+      <check_value value="Globals.$ActiveTasks? or @Globals.$Active"/>
+    </conditions>
+    <actions>
+      <do_if value="Globals.$ActiveTasks?">
+        <set_value name="$keep" exact="[]"/>
+        <do_for_each name="$rt" in="Globals.$ActiveTasks">
+          <do_if value="not @$rt.$started or not @$rt.$dur or player.age le $rt.$started + $rt.$dur + 600s">
+            <append_to_list name="$keep" exact="$rt"/>
+          </do_if>
+        </do_for_each>
+        <set_value name="Globals.$ActiveTasks" exact="$keep"/>
+        <set_value name="Globals.$Active" exact="$keep.count"/>
+      </do_if>
+      <do_else>
+        <set_value name="Globals.$Active" exact="0"/>
+      </do_else>
+    </actions>
+  </cue>
+
+</cues>
+</mdscript>
